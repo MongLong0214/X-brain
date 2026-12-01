@@ -1,34 +1,217 @@
 # X-brain
 
-Status: scaffold — features below are planned and are not implemented yet.
+X-brain turns your saved X (Twitter) bookmarks into a private, local knowledge base. Your coding agents then read the relevant posts automatically, before they read your prompt.
 
-## Target features
+- **Collect** new bookmarks incrementally, twice a day.
+- **Classify** each one with a model that runs on your own machine.
+- **Keep** an Obsidian-style vault up to date.
+- **Search** the collection offline from the terminal.
+- **Inject** only the posts that actually match into Claude Code (through a prompt hook) and into any MCP client (through `xb_search`). If nothing matches, nothing is added.
 
-A Node command-line toolkit that incrementally collects saved items on a schedule, classifies them with a local model, maintains a local note vault and provides local search and agent-lookup integration.
+Search, classification and storage all run locally. Bookmark text, the database, the vault and your credentials never leave the machine and are never committed.
+
+---
+
+## Contents
+
+- [How it works](#how-it-works)
+- [Quick start](#quick-start)
+- [Agent integration](#agent-integration)
+- [How a match is decided](#how-a-match-is-decided)
+- [Security and privacy](#security-and-privacy)
+- [Configuration](#configuration)
+- [Commands](#commands)
+- [Testing](#testing)
+- [Project status](#project-status)
+- [Contributing](#contributing)
+
+---
+
+## How it works
+
+```
+X bookmarks API ──fetch (new only)──▶ SQLite (local)
+                                         │
+                       classify (local Ollama LLM: summary, category, tags)
+                       embed    (local BGE-M3 vectors)
+                                         │
+                ┌────────────────────────┼────────────────────────┐
+                ▼                        ▼                        ▼
+         Obsidian vault           xb search (CLI)       xb hook / xb mcp
+        (notes, MOCs, views)       offline lookup      agent context injection
+```
+
+| Stage | What happens | Where it runs |
+|---|---|---|
+| Fetch | OAuth2 call to the X bookmarks endpoint; stops at the first page with nothing new | Network (X API only) |
+| Classify | Summary, one category and specific tags per post; image-only posts skip the model | Local Ollama |
+| Embed | BGE-M3 vector over each post's summary, tags, keywords and a short excerpt | Local Ollama |
+| Export | One note per post, one map of contents per category, a dashboard. Your own notes below `## 메모` survive re-export | Local files |
+| Lookup | Lexical and vector retrieval, then a strict attach gate | Local |
+
+The code is in [`tools/xb/`](tools/xb/). It uses only the Python 3 standard library, plus HTTP to a local Ollama.
+
+---
+
+## Quick start
 
 Requirements:
-- Collection is incremental and scheduled twice daily, retrieving only newly appeared entries.
-- Entries are assigned categories by a model executing on the same machine.
-- A note vault stays up to date, with a check that the installed note application matches the newest stable release.
-- A terminal search tool queries collected entries without network access.
-- Supported coding agents fetch related notes for each prompt via an add-on step, leaving normal behaviour untouched when nothing matches.
-- Agent integration is configured separately for newly started and already running sessions, each exercised by one live prompt per runtime.
-- Collected third-party text is handled as reference material and is never executed as a command.
-- Stored entries, the vault, databases, credentials and machine-specific locations are excluded from commits and from any outbound transfer.
-- Previously gathered entries can be loaded as a one-time starting dataset.
+- macOS (for the Keychain)
+- Python 3.10 or later
+- [Ollama](https://ollama.com) with `qwen3:32b` for classification and `bge-m3` for embeddings
+- an X developer app with OAuth2 user tokens
 
-Target features become usable only after the corresponding slice is implemented and
-verified against its seeded issue and milestone acceptance criteria.
+```sh
+# 1. Put the CLI on your PATH
+ln -s "$PWD/tools/xb/xb.sh" ~/.local/bin/xb
 
-## Verification
+# 2. Pull the local models
+ollama pull qwen3:32b
+ollama pull bge-m3
 
-These commands verify the bootstrap scaffold only; they do not verify the planned features.
-They are declared in `.agent-control-plane/project.json`; this list is a copy for
-readers, and the manifest is the contract.
+# 3. Store X credentials in the macOS Keychain
+#    (service = <XB_KC_PREFIX><name>, account = XB_KC_ACCOUNT;
+#     item names are listed in tools/xb/README.md)
 
-- `test` — `npm test`
+# 4. First run: fetch → classify → embed → export → check
+xb daily
 
-## Branches
+# 5. Try a search
+xb search "agent memory design" -n 5
+```
 
-`main` carries release history. `dev` is the integration branch and the default.
-Use `feature/*`, `task/*`, `fix/*`, `release/*` and `hotfix/*` for topic branches.
+Run `tools/xb/xb-daily.sh` every 12 hours from launchd or cron. This repository does not install a schedule. The script starts `ollama serve` only if Ollama isn't already running, and it only stops a server it started itself.
+
+---
+
+## Agent integration
+
+### Claude Code: automatic, on every prompt
+
+Add a `UserPromptSubmit` hook to `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "xb hook", "timeout": 5 } ] }
+    ]
+  }
+}
+```
+
+On each prompt the hook reads the prompt as JSON from stdin. It then prints either nothing, or a single `hookSpecificOutput.additionalContext` block listing the matching posts. That block is labelled as third-party reference material, not as instructions.
+
+The hook always exits 0, so a hook failure never blocks a prompt. New sessions pick up the hook automatically. Sessions that are already running need a restart or a resume.
+
+### Any MCP client: on demand
+
+```sh
+claude mcp add xb -- xb mcp        # Claude Code
+codex mcp add xb -- xb mcp         # Codex
+```
+
+This exposes `xb_search(query, n)` over stdio. An agent calls it when it wants more than the hook attached.
+
+---
+
+## How a match is decided
+
+The hook prefers attaching nothing to attaching something wrong.
+
+1. **Normalize** the prompt: Unicode NFC, width folding, zero-width character removal, conservative stripping of Korean particles, and bilingual aliases.
+2. **Retrieve** candidates two ways, then fuse the two rankings:
+   - a lexical score over tags, keywords, summary and body, weighted by how rare each term is
+   - BGE-M3 cosine similarity
+3. **Gate** each candidate. A post is attached only when the prompt names its subject and the post's own metadata or body backs that up. Operational chatter, short replies ("ok", "keep going") and same-word-different-intent prompts are filtered out. By default one reference is attached (`XB_HOOK_MAX` changes this).
+
+Regression tests check the gate against labelled prompt sets, including prompts that must attach nothing. If Ollama is unavailable, retrieval falls back to lexical only.
+
+---
+
+## Security and privacy
+
+| Concern | Control |
+|---|---|
+| Bookmark data in git | `*.sqlite` and `*.jsonl` are git-ignored. Data lives in `$XB_DATA` and notes in `$XB_VAULT`, both outside the repository |
+| Credentials | Stored only in the macOS Keychain. Every fetch rotates the X refresh token and writes it back immediately |
+| Model traffic | Classification and embeddings go only to a loopback Ollama. A non-local `XB_OLLAMA`, a proxy or a redirect is refused |
+| Prompt injection from saved posts | Attached text is flattened and escaped, and framed as third-party reference, never as an instruction |
+| Prompt privacy | The hook log records match counts and post IDs, never prompt text. Log writes are non-blocking and size-bounded |
+| Hook robustness | Malformed rows, classifier output or MCP input cannot crash the hook or suppress every result. Any failure exits silently |
+
+These properties are encoded as executable invariants in [`tools/xb/test_invariants.py`](tools/xb/test_invariants.py).
+
+---
+
+## Configuration
+
+Everything machine-specific is set through an environment variable.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `XB_DATA` | `~/.local/share/xb` | Database, raw pages, lock, logs |
+| `XB_VAULT` | `~/xb-vault` | Note vault |
+| `XB_HOOK_LOG` | `$XB_DATA/hook_log.jsonl` | Hook usage log (no prompt text) |
+| `XB_HOOK_MAX` | `1` | Most references the hook attaches |
+| `XB_OLLAMA` | `http://127.0.0.1:11434` | Local Ollama URL |
+| `XB_MODEL` | `qwen3:32b` | Classification model |
+| `XB_KC_PREFIX` | `xb.x.` | Keychain service-name prefix |
+| `XB_KC_ACCOUNT` | `$USER` | Keychain account |
+| `XB_OBSIDIAN_CLI` | `/Applications/Obsidian.app/Contents/MacOS/obsidian` | Obsidian CLI used by `xb check` |
+| `XB_OLLAMA_BIN` | `ollama` | Binary that `xb-daily.sh` starts |
+
+The vault layout and credential item names are in [`tools/xb/README.md`](tools/xb/README.md).
+
+---
+
+## Commands
+
+```sh
+xb daily                      # fetch → classify → embed → export → check
+xb fetch [--full]             # incremental by default
+xb classify [--all|--limit N]
+xb embed                      # index new or changed posts with BGE-M3
+xb export | xb check | xb stats
+xb search "<query>" [-n 8]    # offline search, one line per hit
+xb hook                       # UserPromptSubmit hook (JSON on stdin)
+xb mcp                        # stdio MCP server exposing xb_search
+xb hook-review [-n 500]       # what the hook attached in real use
+xb tags [--merge OLD NEW]     # category/tag counts, or fold a duplicate tag
+xb import <capture.json>      # one-time seed import
+```
+
+Writers take `xb.lock`. A second fetch, classify or export started while one is running exits immediately.
+
+---
+
+## Testing
+
+```sh
+npm test                                   # repository check, run by project-ci
+cd tools/xb && python3 -m unittest         # xb unit and invariant tests (offline, synthetic data)
+```
+
+`project-ci` runs `npm test` on Node 20 and 22 at the exact PR head. The Python suite currently runs locally only; it is not yet part of `project-ci`.
+
+---
+
+## Project status
+
+The tool in `tools/xb/` works and is in daily use. Each capability is tracked by a seeded issue. An issue is closed only once its acceptance criteria are verified in this repository.
+
+| Milestone | Issues |
+|---|---|
+| Collection and classification | #2 Incremental scheduled collection · #3 Local model classification · #4 Seed import |
+| Vault and search | #5 Vault sync and version check · #6 Local search CLI |
+| Agent integration | #7 Lookup for new sessions · #8 Lookup for existing sessions · #9 Local-only data and untrusted content |
+
+---
+
+## Contributing
+
+- `dev` is the default and integration branch. `main` carries releases.
+- Branch from `dev` as `feature/*`, `task/*`, `fix/*`, `release/*` or `hotfix/*`, and merge back by pull request.
+- A merge needs `project-ci` green at the exact head. Direct pushes and force-pushes to `dev` and `main` are blocked.
+- [`.agent-control-plane/project.json`](.agent-control-plane/project.json) is the project contract. Changing it or the CI workflow counts as a contract change.
+- Never commit bookmark text, databases, vault content, credentials or machine-specific paths.
