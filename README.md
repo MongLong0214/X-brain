@@ -120,12 +120,12 @@ This exposes `xb_search(query, n)` over stdio. An agent calls it when it wants m
 The hook prefers attaching nothing to attaching something wrong.
 
 1. **Normalize** the prompt: Unicode NFC, width folding, zero-width character removal, conservative stripping of Korean particles, and bilingual aliases.
-2. **Retrieve** candidates two ways, then fuse the two rankings:
-   - a lexical score over tags, keywords, summary and body, weighted by how rare each term is
-   - BGE-M3 cosine similarity
+2. **Retrieve** candidates two ways:
+   - a lexical score over tags, keywords, summary and body, weighted by how rare each term is (metadata counts only when the post text corroborates it)
+   - BGE-M3 cosine similarity against two per-post vectors built by `xb embed`. The final score is the cosine plus a small lexical bonus (at most 0.10) and must reach 0.62. The query embedding runs inside a 0.42 s budget; if it cannot, lookup uses the lexical result.
 3. **Gate** each candidate. A post is attached only when the prompt names its subject and the post's own metadata or body backs that up. Operational chatter, short replies ("ok", "keep going") and same-word-different-intent prompts are filtered out. By default one reference is attached (`XB_HOOK_MAX` changes this).
 
-Regression tests check the gate against labelled prompt sets, including prompts that must attach nothing. If Ollama is unavailable, retrieval falls back to lexical only.
+The intent filter is a heuristic, not a classifier. Offline tests use synthetic fixtures, including prompts that must attach nothing. If Ollama, the `bge-m3` model or the index is unavailable, retrieval falls back to lexical only. Lookup never writes the index; `xb daily` embeds new and changed posts after classification.
 
 ---
 
