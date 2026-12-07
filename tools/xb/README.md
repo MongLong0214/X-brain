@@ -1,7 +1,7 @@
 # xb — X bookmark knowledge DB
 
 ```sh
-xb search "<query>" [-n 8]   # one line per hit: date @author [tags] summary + URL
+xb search "<query>" [-n 8]   # per hit: date @author [tags] summary + URL, then the original text and links
 xb daily                     # fetch → classify → embed changed posts → export notes
 xb fetch [--full]            # incremental; stops at the first page with nothing new
 xb classify [--all|--limit N]
