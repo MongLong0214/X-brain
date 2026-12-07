@@ -127,6 +127,9 @@ The hook prefers attaching nothing to attaching something wrong.
 4. **Confidence.** The hook attaches unprompted, so it asks for more than a search does: the score must reach 0.79, or the words the prompt shares with the post must be rare across the database. One ordinary shared word ("CEO", "code") is not enough. This trades recall for silence: on everyday work prompts the hook almost never speaks, and it misses some relevant posts. `xb search` and the `xb_search` MCP tool are not affected, so an agent can still look things up itself.
 5. **Intent (optional).** If `intent.json` exists in the data directory (`{"w": [1024 floats], "b": float}`, a linear model over the prompt embedding trained on your own prompts), a prompt that reads as a question about a subject gets a lower bar, down to the search floor; work chatter keeps the strict one. Without the file every prompt gets the strict bar. A prompt with several sentences is also scored sentence by sentence, so a format instruction tacked onto a request does not dilute the subject. No model file or trainer ships with the repo.
 
+**Search is separate from the hook.** `xb search` and `xb_search` rank by similarity without the hook's vetoes and return the nearest posts (floor 0.50), because the reader asked and can judge. A result under the hook's floor is prefixed `(약한 일치)`: nearest post, usually unrelated.
+
+
 The intent filter is a heuristic, not a classifier. Offline tests use synthetic fixtures, including prompts that must attach nothing. If Ollama, the `bge-m3` model or the index is unavailable, retrieval falls back to lexical only. Lookup never writes the index; `xb daily` embeds new and changed posts after classification.
 
 ---

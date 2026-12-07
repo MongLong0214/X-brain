@@ -1369,6 +1369,8 @@ def lexical_rank(con, query, prepared=None, records=None):
 EMBED_MODEL = "bge-m3"
 INDEX_VERSION = "corroborated-views-v2"  # bump when embedding_texts/normalization changes
 SEMANTIC_FLOOR = .62
+SEARCH_FLOOR = .50    # explicit search: nearest posts, the reader judges
+SEARCH_RELATIVE = .80
 DENSE_FLOOR = .55
 DENSE_MARGIN = .04
 # A missing literal translation of a general concept is not an intent conflict.
@@ -1546,7 +1548,7 @@ def query_views(query):
     return views
 
 
-def rank(con, query):
+def rank(con, query, strict=True):
     start = time.monotonic()
     terms = query_terms(query)
     if not terms or set(terms) <= {"ai", "agent", "code", "coding", "tool", "model", "software", "system", "data"}:
@@ -1637,7 +1639,7 @@ def rank(con, query):
         for cosine, row, body, labels, eligible in dense:
             # Ineligible sources still count as competitors for the margin.
             # Removing one must not manufacture confidence in an unrelated post.
-            if not eligible or not required <= body:
+            if not eligible or (strict and not required <= body):
                 continue
             meta = {t for label in labels for t in label}
             unmatched = (set(terms) & meta) - body
@@ -1645,14 +1647,14 @@ def rank(con, query):
                 without_urls(row["summary"]) + " " + without_urls(row["text"]))}
             independent = (separated and row["id"] == leader[1]["id"]
                            and not unmatched - CONCEPTS)
-            if unmatched and not independent:
+            if strict and unmatched and not independent:
                 continue
             score = cosine + .10 * lex_scores.get(row["id"], 0) / best
             if independent:
                 # The unambiguous dense leader earns the same bounded bonus as
                 # a perfect lexical match, without requiring shared words.
                 score = cosine + .10
-            if score >= SEMANTIC_FLOOR:
+            if score >= (SEMANTIC_FLOOR if strict else SEARCH_FLOOR):
                 scored.append((len(set(terms) & body), score, row))
         return terms, heapq.nlargest(20, scored, key=lambda x: x[1])
     except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
@@ -1728,12 +1730,16 @@ def search_text(query, n=8):
         return "no matching bookmarks"
     con = db_ro()
     try:
-        _, scored = rank(con, query)
-        keep = [r for _, score, r in scored if score >= HOOK_RELATIVE * scored[0][1]][:min(n, 20)] if scored else []
-        keep = full_rows(con, keep)
+        # A search the reader asked for wants the nearest posts, not the hook's
+        # proof: no lexical vetoes, a lower floor, and the reader picks.
+        _, scored = rank(con, query, strict=False)
+        top = [(score, r) for _, score, r in scored if score >= SEARCH_RELATIVE * scored[0][1]][:min(n, 20)] if scored else []
+        keep = full_rows(con, [r for _, r in top])
     finally:
         con.close()
-    return "\n".join(fmt_hit(r, source=SOURCE_CHARS) for r in keep) if keep else "no matching bookmarks"
+    # Below the hook's floor a result is only the nearest post, not a match.
+    return "\n".join(("" if score >= SEMANTIC_FLOOR else "(약한 일치) ") + fmt_hit(r, source=SOURCE_CHARS)
+                     for (score, _), r in zip(top, keep)) if keep else "no matching bookmarks"
 
 
 def cmd_search(args):
@@ -1861,7 +1867,9 @@ MCP_TOOL = {
                     "to something they saw or saved, or when recent cases or figures would help. Skip it for "
                     "progress orders and routine implementation. Use 2-3 keywords; retry once in another "
                     "language if nothing matches. Each result gives date, author, tags, a summary, the URL, "
-                    "then the post's original text and links, which are the real content."),
+                    "then the post's original text and links, which are the real content. A line starting "
+                    "with (약한 일치) is only the nearest post, usually unrelated: use it only if its text "
+                    "really fits."),
     "inputSchema": {"type": "object", "properties": {
         "query": {"type": "string", "description": "keywords, e.g. 'agent memory' or '블렌더 애니메이션'"},
         "n": {"type": "integer", "description": "max results (default 8, max 20)"}},
