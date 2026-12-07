@@ -1061,9 +1061,82 @@ BROAD = set("""ai agent llm model tool tools code coding design automation searc
 """.split())
 
 
+def work_followup(prompt):
+    """Recognize work-control clauses before interpreting their nouns as topics.
+
+    Normalize spacing and stray Korean keystrokes only for intent, never for
+    retrieval. A separate substantive clause can still start a new subject.
+    """
+    q = normalize_text(prompt)
+    q = re.sub(r"[\u1100-\u11ff\u3130-\u318f]", "", q)
+    compact = re.sub(r"\s+", "", q)
+    # These questions need conversation state, not background on the noun they
+    # mention. 'How' is not sufficient evidence of a knowledge request.
+    if re.search(
+        r"(?:아까|이전|방금|지난번).{0,100}(?:반영|넣|들어|적용|수정|구현).{0,40}(?:맞|마자|됐|했|있|거)|"
+        r"(?:만|만더)(?:없애|지우|제거|바꾸|고치|추가|넣).{0,16}(?:돼|되는|되나|되겠|될까)|"
+        r"(?:리뷰|검토|테스트|ci)(?:에서|가|로).{0,20}(?:잡히|잡아|걸러|걸리)|"
+        r"(?:정상인지|제대로됐는지|잘됐는지|반영됐는지|들어갔는지).{0,20}(?:확인|체크|점검)|"
+        r"(?:제출|보고|전달|공유)(?:하라는데|해야한다는데|하는건가|하라는거)", compact):
+        return True
+    if re.search(
+        r"\b(?:do (?:i|we)|is it|are (?:you|we))\b.{0,35}\b(?:need (?:this|that|it)|done|sure)\b|"
+        r"\b(?:did|have) (?:you|we|i|the agent)\b.{0,60}\b(?:include|included|apply|applied|add|added|fix|fixed)\b|"
+        r"\b(?:will|would|wont|wouldnt)\b.{0,30}\b(?:review|tests?|ci)\b.{0,20}\bcatch\b|"
+        r"\b(?:is|would)\b.{0,30}\b(?:removing|deleting|changing)\b.{0,40}\b(?:enough|sufficient)\b|"
+        r"\bis (?:this|that|the)\b.{0,35}\b(?:necessary|valid|underway)\b|"
+        r"\b(?:check|verify)\b.{0,30}\b(?:this|that|the)\b.{0,30}\b(?:works|valid)\b|"
+        r"\b(?:they say|we (?:have|need) to)\b.{0,40}\bsubmit\b", q):
+        return True
+    if re.search(r"(?:^|\s)(?:이거|그거|저거|그|저|해당)\s*.{0,24}(?:필요해|필요한|필요있|써야|맞아|맞지)", q):
+        return True
+    # A literal tool invocation asks for its output, not an article about tools.
+    if re.search(r"^(?:(?:please|just|can you|could you)\s+)*(?:call|invoke|execute|run)\b"
+                 r".{0,100}\b(?:tool|command)\b.{0,60}\b(?:print|return|show|once)\b|"
+                 r"\bopen the file\b.{0,30}\b(?:generated|created|saved)\b", q):
+        return True
+    if re.search(r"(?:도구|툴|명령).{0,24}(?:한번|한번만|호출|실행).{0,24}(?:결과|출력|해줘)", compact):
+        return True
+    # An artifact's bookkeeping is different from designing a logging system.
+    if (re.search(r"(?:\blog(?:[은는이가을를])?(?!\w)|로그)", q)
+            and re.search(r"(?:어떻게\s*(?:쌓|남|적)|\bhow\b.{0,25}\b(?:fill|append|update)\b)", q)
+            and not re.search(r"(?:설계|복구|관측|아키텍처|\b(?:design|recovery|observability|architecture)\b)", q)):
+        return True
+    # Progress/delegation is local control unless it supplies another subject
+    # or asks a substantive question. Ignore product names in this decision.
+    if (re.search(r"(?:진행|자율|쭉|알아서|계속|이어가|마무리해|처리해)", compact)
+            or re.search(r"\b(?:keep going|keep at it|carry on|go on|proceed|handle|take care of|finish it|move along)\b", q)):
+        subjects = set(query_terms(q)) - NAMES
+        subjects -= {"state", "review", "report", "deployment", "channel", "tool", "api", "mcp"}
+        known = subjects & (CONCEPTS | {"seo", "tts", "ci", "quality"})
+        request = re.search(r"(?:방법|원리|설계|전략|추천|비교|어떻게|싶어|싶다)|"
+                            r"\b(?:how|why|explain|design|compare)\b", q)
+        if len(known) < 2 and not request:
+            return True
+        if re.search(r"(?:진행|작업|처리).{0,8}(?:중|됐|맞|거지|있어)|"
+                     r"(?:상태|진행).{0,12}(?:점검|확인)|\b(?:still|already) (?:running|working)\b", compact):
+            return not request
+    # Affirmations/status questions supply no problem to research. Requiring a
+    # request here prevents generic upbeat summaries from winning on tone.
+    if re.search(r"(?:잘되고|잘돼가|잘돌아가|순조로|이제된거|충분하다는거)|"
+                 r"(?:설정|수정|변경|작업).{0,12}(?:잘됐|맞지)", compact):
+        return not re.search(r"(?:왜|어떻게|방법|원리|설계|전략)", compact)
+    if re.search(r"\b(?:everything|things|this|that|it)\b.{0,30}\b(?:going smoothly|looking better|looks fine|improving steadily)\b|"
+                 r"\bstill making progress\b", q):
+        return True
+    return False
+
+
 def attach_intent(prompt):
     """Suppress conversational/operational followups, even when they name a tool."""
     q = normalize_text(prompt)
+    if work_followup(q):
+        # A local-control preamble does not cancel a separate subject request.
+        clauses = re.split(r"[!?;\n]+|\.\s+|그리고|\band (?=how|why|explain|design)", q)
+        if not any(not work_followup(c) and re.search(
+                r"(?:어떻게|방법|원리|설계|전략|추천|비교|찾아|알려)|"
+                r"\b(?:how|why|explain|recommend|compare|design|find)\b", c) for c in clauses):
+            return False
     # Reporting work is not asking about its incidental nouns. Keep substantive
     # questions, including one after a status preamble; a question mark or
     # "what now?" alone does not turn an update into a research request.
@@ -1134,13 +1207,15 @@ def attach_intent(prompt):
     if re.search(r"\b(?:check|read|tail|show|inspect)\s+(?:the\s+)?(?:\w+\s+){0,2}logs\b|로그.{0,16}(?:봐줘|보여줘|읽어|열어)|(?:변수명|파일 ?이름|폴더 ?이름).{0,40}(?:바꿔|변경|rename)", q):
         return False
     # Reply drafting and quoted conversations need no unrelated background recall.
-    if re.search(r"(?:답글|댓글|reply|comment).{0,80}(?:답해|답장|고맙|한 ?문장|줄여|써줘|reply|respond)|(?:reply|respond).{0,40}(?:comment|tweet)|번역(?:해|만)", q):
+    if re.search(r"(?:답글|댓글|reply|comment).{0,80}(?:답해|답장|고맙|한 ?문장|줄여|써줘|reply|respond)|(?:reply|respond|write|draft).{0,40}(?:comment|tweet)|번역(?:해|만)", q):
         return False
-    if re.search(r"(?:상태만|결과만|진행 ?상황|어디까지|됐어\?|됐는지|중인지|종료해|세션.{0,8}상태|커밋해|푸시해|로그.{0,12}확인|여기까지|내일.{0,12}이어|다음에|\b(?:status update|file status|are you done|git status|git diff|wait for my)\b)", q):
+    if re.search(r"(?:상태만|결과만|진행 ?상황|어디까지|됐어\?|됐는지|중인지|종료해|세션.{0,8}상태|커밋해|푸시해|로그.{0,12}확인|여기까지|내일.{0,12}이어|다음에|나중에\s*할게|\b(?:status update|file status|are you done|git status|git diff|wait for my)\b)", q):
         return False
     if not subject_request and re.search(r"(?:다 ?끝났|끝났어|완료됐)", q):
         return False
-    if re.search(r"(?:창\s*(?:닫|열)|(?:기존\s*)?테스트.{0,15}(?:실행|돌려)|\b(?:run|rerun) (?:the |existing |unit |all )*tests\b|tests (?:finished|passed|failed)|^translate\b)", q):
+    if re.search(r"(?:창\s*(?:만\s*)?(?:닫|열)|(?:기존\s*)?테스트.{0,15}(?:실행|돌려)|\b(?:run|rerun) (?:the |existing |unit |all )*tests\b|tests (?:finished|passed|failed)|^translate\b)", q):
+        return False
+    if re.search(r"\bopen (?:this|that|the|my)\b.{0,50}\b(?:note|file|link)\b", q):
         return False
     return True
 
@@ -1149,6 +1224,18 @@ def prepared_terms(row):
     labels = [query_terms(t) for t in string_list(row["tags"])[1:] + string_list(row["keywords"])]
     body = sorted(_terms(without_urls(row["summary"]) + " " + without_urls(row["text"])))
     return json.dumps([labels, body], ensure_ascii=True, separators=(",", ":"))
+
+
+def searchable_post(row):
+    # The classifier's media placeholder describes the absence of text. It is
+    # never evidence, even when a stale vector or a free tag matches perfectly.
+    if plain(row["summary"]).startswith("본문 없음"):
+        return False
+    if "media-only" in string_list(row["tags"]):
+        return len(without_urls(row["text"]).strip()) >= 15
+    # Most records have a usable summary. Avoid rescanning their long source
+    # bodies just to establish nonemptiness on every fresh hook process.
+    return bool(without_urls(row["summary"]).strip() or without_urls(row["text"]).strip())
 
 
 def load_prepared(con):
@@ -1198,6 +1285,8 @@ def lexical_rank(con, query, prepared=None, records=None):
             substr(summary,1,1000) AS summary, substr(text,1,16000) AS text
             FROM tweets ORDER BY id LIMIT 10000"""):
             if not isinstance(row["id"], str) or not row["id"] or len(row["id"]) > 256:
+                continue
+            if not searchable_post(row):
                 continue
             cached = prepared.get(row["id"])
             if cached and cached[0] == source_fingerprint(row):
@@ -1442,6 +1531,7 @@ def rank(con, query):
             try:
                 if not isinstance(row["id"], str) or not row["id"] or len(row["id"]) > 256:
                     continue
+                eligible = searchable_post(row)
                 fingerprint = source_fingerprint(row)
                 cached = prepared.get(row["id"]) if prepared is not None else None
                 if cached and cached[0] == fingerprint:
@@ -1449,15 +1539,16 @@ def rank(con, query):
                 else:
                     labels = [query_terms(label) for label in string_list(row["tags"])[1:] + string_list(row["keywords"])]
                     body = set(_terms(without_urls(row["summary"]) + " " + without_urls(row["text"])))
-                records.append((row, {t for label in labels for t in label}, body, labels))
+                if eligible:
+                    records.append((row, {t for label in labels for t in label}, body, labels))
                 if (row["fingerprint"] != fingerprint or not body
                         or not (string_list(row["tags"])[1:] or string_list(row["keywords"]))):
                     continue
                 vectors = []
                 for field in ("summary_vector", "source_vector"):
                     vectors.append(stored_vector(row[field]))
-                candidates.append((row, body, vectors, labels))
-                if len(candidates) == 1:
+                candidates.append((row, body, vectors, labels, eligible))
+                if pool is None and eligible:
                     # Once a valid candidate exists, overlap local HTTP with the
                     # lexical retrieval and index validation. One bounded request;
                     # missing/stale/corrupt-only indexes still make no HTTP call.
@@ -1473,7 +1564,7 @@ def rank(con, query):
                     prepared = load_prepared(con)
             except (ValueError, TypeError, OverflowError):
                 continue  # one damaged index row must not suppress healthy ones
-        if not candidates:
+        if pool is None:
             return lexical_rank(con, query, prepared, records=records)
         terms, lexical = lexical_rank(con, query, prepared, records=records)
         if not terms:
@@ -1487,9 +1578,9 @@ def rank(con, query):
         lex_scores = {row["id"]: score for _, score, row in lexical}
         best = max(lex_scores.values(), default=1)
         dense = []
-        for row, body, vectors, labels in candidates:
+        for row, body, vectors, labels, eligible in candidates:
             cosine = max(vector_similarity(query_vector, v, query_norm2) for v in vectors)
-            dense.append((cosine, row, body, labels))
+            dense.append((cosine, row, body, labels, eligible))
         # Compare against ALL valid candidates, before any lexical veto. Removing
         # a close runner-up must never manufacture a confident semantic margin.
         leaders = heapq.nlargest(2, dense, key=lambda item: item[0])
@@ -1497,8 +1588,10 @@ def rank(con, query):
         separated = (leader[0] >= DENSE_FLOOR and
                      leader[0] - (leaders[1][0] if len(leaders) > 1 else 0) >= DENSE_MARGIN)
         scored = []
-        for cosine, row, body, labels in dense:
-            if not required <= body:
+        for cosine, row, body, labels, eligible in dense:
+            # Ineligible sources still count as competitors for the margin.
+            # Removing one must not manufacture confidence in an unrelated post.
+            if not eligible or not required <= body:
                 continue
             meta = {t for label in labels for t in label}
             unmatched = (set(terms) & meta) - body
@@ -1571,6 +1664,33 @@ def cmd_search(args):
     print(search_text(args.query, args.n))
 
 
+HOOK_SCORE = 0.79   # a match this close needs no shared words
+HOOK_RARITY = 9.0   # otherwise the shared words must be rare across the DB
+
+
+def hook_confident(con, terms, hit):
+    """Unprompted attachment needs stronger evidence than a search the owner asked for.
+
+    On 670 real prompts every wrong attachment scored under 0.78 and shared at most
+    8.2 of rarity (sum of ln(N/df) over shared words): one ordinary word such as
+    "CEO" or "code". Staying silent is cheap; the agent can still call xb_search.
+    """
+    _, score, row = hit
+    if score >= HOOK_SCORE:
+        return True
+    try:
+        own = " ".join(plain(row[k]) for k in ("text", "summary", "tags"))
+        shared = [_matcher(t) for t in terms if _matcher(t)(own)]
+        if not shared:
+            return False
+        bodies = [" ".join(plain(v) for v in r)
+                  for r in con.execute("SELECT text, summary, tags FROM tweets")]
+        return sum(math.log(len(bodies) / max(1, sum(1 for b in bodies if m(b))))
+                   for m in shared) >= HOOK_RARITY
+    except (sqlite3.Error, ValueError, TypeError, KeyError, IndexError):
+        return False
+
+
 def hook_hits(con, prompt):
     relative = float(os.environ.get("XB_HOOK_RELATIVE", HOOK_RELATIVE))
     if not math.isfinite(relative) or not 0 <= relative <= 1:
@@ -1581,7 +1701,7 @@ def hook_hits(con, prompt):
     else:
         terms, scored = query_terms(prompt), []
     qualified = [x for x in scored if x[1] >= relative * scored[0][1]] if scored else []
-    keep = qualified[:maximum]
+    keep = [x for x in qualified[:maximum] if hook_confident(con, terms, x)]
     hook_hits.last = {"terms": len(terms), "passed": len(scored), "kept": len(keep),
                       "weights": [round(w, 1) for _, w, _ in scored[:maximum + 2]],
                       "relative_trimmed": len(scored) - len(qualified),

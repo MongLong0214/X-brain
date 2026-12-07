@@ -28,6 +28,11 @@ class EmbeddingTests(Fixture):
         with patch.object(xb, 'embed_texts', return_value=[vector()]):
             return self.ids(query)
 
+    def ranked(self, query):
+        # Ranking only: the hook adds its own confidence gate (hook_confident).
+        with patch.object(xb, 'embed_texts', return_value=[vector()]):
+            return [r['id'] for _, _, r in xb.rank(self.con, query)[1]][:1]
+
     def test_paraphrase_recall_without_literal_metadata_overlap(self):
         self.row(tags=['voice'], summary='Live speech conversations with a local voice model')
         self.index()
@@ -69,7 +74,7 @@ class EmbeddingTests(Fixture):
         self.index('1', cosine=.59); self.index('2', cosine=.48)
         query = '컴퓨터랑 말로 서로 얘기하고 싶어'
         self.assertEqual(xb.lexical_rank(self.con, query)[1], [])
-        self.assertEqual(self.semantic(query), ['1'])
+        self.assertEqual(self.ranked(query), ['1'])
 
     def test_close_dense_candidates_do_not_earn_a_margin_pass(self):
         self.row('1', tags=['voice'], summary='Live speech conversations')
@@ -89,9 +94,19 @@ class EmbeddingTests(Fixture):
         self.row('1', tags=['security'], summary='A vulnerability lets attackers execute arbitrary code')
         self.row('2', tags=['voice'], summary='Voice conversations')
         self.index('1', cosine=.70); self.index('2', cosine=.45)
-        self.assertEqual(self.semantic('security vulnerability patch'), ['1'])
+        self.assertEqual(self.ranked('security vulnerability patch'), ['1'])
         self.index('2', cosine=.69)
-        self.assertEqual(self.semantic('security vulnerability patch'), ['2'])
+        self.assertEqual(self.ranked('security vulnerability patch'), ['2'])
+
+    def test_hook_stays_silent_on_weak_evidence(self):
+        self.row('1', tags=['voice'], summary='Live speech conversations')
+        self.row('2', tags=['animation'], summary='Animated drawings')
+        self.index('1', cosine=.59); self.index('2', cosine=.48)
+        query = '컴퓨터랑 말로 서로 얘기하고 싶어'
+        self.assertEqual(self.ranked(query), ['1'])
+        self.assertEqual(self.semantic(query), [])  # 0.69 < HOOK_SCORE, no shared words
+        self.index('1', cosine=.72)
+        self.assertEqual(self.semantic(query), ['1'])
 
     def test_prose_feedback_abstains_before_embedding(self):
         self.row(tags=['seo', 'style'], summary='SEO prose voice style sentence reads')
