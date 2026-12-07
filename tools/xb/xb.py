@@ -1504,6 +1504,48 @@ def cmd_embed(args):
         con.close()
 
 
+INTENT = DATA / "intent.json"
+
+
+def intent_score(vector):
+    """P(the prompt asks about a subject), from a linear model over the query embedding.
+
+    The model is optional and local: {"w": [...], "b": float}, trained on the
+    owner's own prompts. Without it every prompt gets the strict hook bar.
+    """
+    model = getattr(intent_score, "model", False)
+    if model is False:
+        try:
+            raw = json.loads(INTENT.read_text())
+            model = ([float(x) for x in raw["w"]], float(raw["b"]))
+        except (OSError, ValueError, TypeError, KeyError):
+            model = None
+        intent_score.model = model
+    if model is None or len(model[0]) != len(vector):
+        return None
+    norm = math.hypot(*vector) or 1.0
+    z = sum(a * b for a, b in zip(model[0], vector)) / norm + model[1]
+    return 1 / (1 + math.exp(-max(-30.0, min(30.0, z))))
+
+
+def query_views(query):
+    """The whole prompt, plus each sentence that carries a subject of its own.
+
+    A format or length instruction tacked onto a request ("... in 150 words")
+    dilutes the whole-prompt embedding. Scoring the best sentence keeps the
+    subject from being averaged away.
+    """
+    whole = normalize_text(plain(query, 16000))
+    views = [whole]
+    for part in re.split(r"(?<=[.!?。？！])\s+|\n+", whole):
+        part = part.strip()
+        if part and part != whole and part not in views and len(query_terms(part)) >= 2:
+            views.append(part)
+        if len(views) == 4:
+            break
+    return views
+
+
 def rank(con, query):
     start = time.monotonic()
     terms = query_terms(query)
@@ -1557,8 +1599,7 @@ def rank(con, query):
                     if remaining < .05:
                         return lexical_rank(con, query, prepared)
                     pool = ThreadPoolExecutor(max_workers=1)
-                    query_future = pool.submit(embed_texts,
-                        [normalize_text(plain(query, 16000))], timeout=min(1.5, remaining))
+                    query_future = pool.submit(embed_texts, query_views(query), timeout=min(1.5, remaining))
                     # Token loading also overlaps HTTP. The LEFT JOIN supplies
                     # unindexed rows to lexical fallback in this same snapshot,
                     # so source fields/fingerprints need no second DB scan.
@@ -1574,13 +1615,17 @@ def rank(con, query):
         # Model loading, queueing and failures fall back to lexical retrieval.
         # math.dist consumes tuples directly; an array would be unpacked into
         # another 1,024 Python floats for every indexed view.
-        query_vector = tuple(query_future.result()[0])
-        query_norm2 = math.hypot(*query_vector) ** 2
+        views = [tuple(v) for v in query_future.result()]
+        intents = [intent_score(v) for v in views]
+        # A sentence view counts only when it reads as a request about a subject.
+        keep = [i for i, p in enumerate(intents) if i == 0 or (p is not None and p >= .5)]
+        rank.intent = max((intents[i] for i in keep if intents[i] is not None), default=None)
+        views = [(views[i], math.hypot(*views[i]) ** 2) for i in keep]
         lex_scores = {row["id"]: score for _, score, row in lexical}
         best = max(lex_scores.values(), default=1)
         dense = []
         for row, body, vectors, labels, eligible in candidates:
-            cosine = max(vector_similarity(query_vector, v, query_norm2) for v in vectors)
+            cosine = max(vector_similarity(q, v, n2) for q, n2 in views for v in vectors)
             dense.append((cosine, row, body, labels, eligible))
         # Compare against ALL valid candidates, before any lexical veto. Removing
         # a close runner-up must never manufacture a confident semantic margin.
@@ -1707,7 +1752,11 @@ def hook_confident(con, terms, hit):
     "CEO" or "code". Staying silent is cheap; the agent can still call xb_search.
     """
     _, score, row = hit
-    if score >= HOOK_SCORE:
+    # A prompt that reads as a question about a subject needs less proof than
+    # work chatter: the bar slides from HOOK_SCORE down to the search floor.
+    intent = getattr(rank, "intent", None)
+    ease = 0.0 if intent is None else max(0.0, min(1.0, (intent - .4) / .4))
+    if score >= HOOK_SCORE - (HOOK_SCORE - SEMANTIC_FLOOR) * ease:
         return True
     try:
         own = " ".join(plain(row[k]) for k in ("text", "summary", "tags"))
@@ -1727,6 +1776,7 @@ def hook_hits(con, prompt):
     if not math.isfinite(relative) or not 0 <= relative <= 1:
         relative = HOOK_RELATIVE
     maximum = min(20, max(0, int(os.environ.get("XB_HOOK_MAX", HOOK_MAX))))
+    rank.intent = None
     if attach_intent(prompt):
         terms, scored = rank(con, prompt)
     else:
