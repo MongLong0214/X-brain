@@ -59,7 +59,7 @@ The code is in [`tools/xb/`](tools/xb/). It uses only the Python 3 standard libr
 Requirements:
 - macOS (for the Keychain)
 - Python 3.9 or later (standard library only)
-- [Ollama](https://ollama.com) with `qwen3:32b` for classification and `bge-m3` for embeddings
+- [Ollama](https://ollama.com) with `qwen3:8b` for classification and `bge-m3` for embeddings
 - an X developer app with OAuth2 user tokens
 
 ```sh
@@ -67,7 +67,7 @@ Requirements:
 ln -s "$PWD/tools/xb/xb.sh" ~/.local/bin/xb
 
 # 2. Pull the local models
-ollama pull qwen3:32b
+ollama pull qwen3:8b
 ollama pull bge-m3
 
 # 3. Store X credentials in the macOS Keychain (see "X credentials" below)
@@ -208,7 +208,7 @@ Everything machine-specific is set through an environment variable.
 | `XB_OLLAMA` | `http://127.0.0.1:11434` | Local Ollama URL |
 | `XB_RERANK` | `http://127.0.0.1:18190` | Local reranker (`llama-server --reranking`); must be loopback |
 | `XB_HOOK_HINTS` | `1` | `0` turns off candidate lines |
-| `XB_MODEL` | `qwen3:32b` | Classification model |
+| `XB_MODEL` | `qwen3:8b` | Classification model |
 | `XB_KC_PREFIX` | `xb.x.` | Keychain service-name prefix |
 | `XB_KC_ACCOUNT` | `$USER` | Keychain account |
 | `XB_OBSIDIAN_CLI` | `/Applications/Obsidian.app/Contents/MacOS/obsidian` | Obsidian CLI used by `xb check` |
