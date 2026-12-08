@@ -443,6 +443,7 @@ class Proven(Fixture):
         self.assertEqual(len(out),6)
         self.assertEqual(out[0]['id'],0)
         self.assertEqual(out[1]['result']['tools'],[xb.MCP_TOOL])
+        self.assertIs(out[1]['result']['tools'][0]['annotations']['readOnlyHint'],True)
         self.assertEqual(out[2]['result'],{})
         self.assertEqual(out[3]['error']['code'],-32601)
         self.assertTrue(out[4]['result']['isError'])
