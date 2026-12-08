@@ -214,17 +214,17 @@ Limits worth knowing:
 ## Testing
 
 ```sh
-npm test                                   # what project-ci runs; includes the Python suite below
+npm test                                   # what CI runs; includes the Python suite below
 cd tools/xb && python3 -m unittest         # xb unit, invariant and hardening tests (offline, synthetic data)
 ```
 
-`project-ci` runs `npm test` on Node 20 and 22 at the exact PR head. `npm test` runs the Python suite through `test/xb-python.test.js`, so a failing Python test fails the check.
+CI runs `npm test` on Node 20 and 22 for every pull request. `npm test` runs the Python suite through `test/xb-python.test.js`, so a failing Python test fails CI.
 
 ---
 
 ## Project status
 
-The tool in `tools/xb/` works and is in daily use. Each capability is tracked by a seeded issue. An issue is closed only once its acceptance criteria are verified in this repository.
+The tool in `tools/xb/` works and is in daily use. Each capability is tracked by an issue, closed once its acceptance criteria are verified in this repository.
 
 | Milestone | Issues |
 |---|---|
@@ -238,8 +238,7 @@ The tool in `tools/xb/` works and is in daily use. Each capability is tracked by
 
 - `dev` is the default and integration branch. `main` carries releases.
 - Branch from `dev` as `feature/*`, `task/*`, `fix/*`, `release/*` or `hotfix/*`, and merge back by pull request.
-- A merge needs `project-ci` green at the exact head. Direct pushes and force-pushes to `dev` and `main` are blocked.
-- [`.agent-control-plane/project.json`](.agent-control-plane/project.json) is the project contract. Changing it or the CI workflow counts as a contract change.
+- A merge needs CI green. Direct pushes and force-pushes to `dev` and `main` are blocked.
 - Never commit bookmark text, databases, vault content, credentials or machine-specific paths.
 
 ---
