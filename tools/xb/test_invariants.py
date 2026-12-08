@@ -584,6 +584,20 @@ class Violations(Fixture):
         ctx = json.loads(self.hook({'prompt':'blender'}))['hookSpecificOutput']['additionalContext']
         self.assertNotIn(injected,ctx)
 
+    def test_V12b_hermes_pre_llm_call_payload(self):
+        self.row(summary='blender guide')
+        claude = json.loads(self.hook({'prompt':'blender'}))['hookSpecificOutput']['additionalContext']
+        history = [{'role':'user','content':'x'*1000}]*200   # a long session: payload far past 64 KB
+        def hermes(message):
+            return self.hook({'hook_event_name':'pre_llm_call','tool_name':None,'session_id':'s',
+                              'extra':{'user_message':message,'conversation_history':history,'platform':'cli'}})
+        self.assertEqual(json.loads(hermes('blender')), {'context': claude})
+        parts = [{'type':'image_url','image_url':{'url':'data:x'}},{'type':'text','text':'blender'}]
+        self.assertEqual(json.loads(hermes(parts)), {'context': claude})
+        for bad in (None, 7, [], [{'type':'text','text':3}], ''):
+            self.assertEqual(hermes(bad), '')
+        self.assertEqual(self.hook({'hook_event_name':'pre_llm_call','extra':'blender'}), '')
+
     def test_V13_log_never_contains_prompt_for_any_row(self):
         self.row('blender')
         self.hook({'prompt':'blender'})

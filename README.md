@@ -117,6 +117,19 @@ On each prompt the hook reads the prompt as JSON from stdin. It then prints eith
 
 The hook always exits 0, so a hook failure never blocks a prompt. New sessions pick up the hook automatically. Sessions that are already running need a restart or a resume.
 
+### Hermes Agent: automatic, on every turn
+
+Add a `pre_llm_call` shell hook to `~/.hermes/config.yaml`:
+
+```yaml
+hooks:
+  pre_llm_call:
+    - command: /absolute/path/to/xb hook
+      timeout: 10
+```
+
+`xb hook` recognises Hermes's payload (`hook_event_name: "pre_llm_call"`, the message in `extra.user_message`) and answers with `{"context": ...}`, which Hermes appends to that turn's user message. Hermes sends the whole conversation with each turn, so payloads up to 64 MB are read. Hermes asks to approve a new hook on first use unless `hooks_auto_accept` is on; a running gateway picks it up within about 30 seconds. `hermes hooks test pre_llm_call` fires it against a sample payload.
+
 ### Any MCP client: on demand
 
 ```sh
