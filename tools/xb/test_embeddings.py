@@ -1,4 +1,6 @@
 """Synthetic semantic-index regressions. No model, live data or network."""
+import os
+os.environ["XB_RERANK"] = "http://127.0.0.1:1"  # tests never reach a real reranker
 import argparse
 import urllib.request
 from array import array

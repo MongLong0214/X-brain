@@ -152,6 +152,20 @@ The hook prefers attaching nothing to attaching something wrong.
 3. **Gate** each candidate. A post is attached only when the prompt names its subject and the post's own metadata or body backs that up. Operational chatter, short replies ("ok", "keep going") and same-word-different-intent prompts are filtered out. By default one reference is attached (`XB_HOOK_MAX` changes this).
 4. **Confidence.** The hook attaches unprompted, so it asks for more than a search does: the score must reach 0.79, or the words the prompt shares with the post must be rare across the database. One ordinary shared word ("CEO", "code") is not enough. The rarity bar (`XB_HOOK_RARITY`, default 9.0, a sum of ln(N/df) over shared words) suits a collection of a few hundred posts or more; a small collection may need a lower value. This trades recall for silence: on everyday work prompts the hook almost never speaks, and it misses some relevant posts. `xb search` and the `xb_search` MCP tool are not affected, so an agent can still look things up itself.
 5. **Intent (optional).** If `intent.json` exists in the data directory (`{"w": [1024 floats], "b": float}`, a linear model over the prompt embedding trained on your own prompts), a prompt that reads as a question about a subject gets a lower bar, down to the search floor; work chatter keeps the strict one. Without the file every prompt gets the strict bar. With the model present, a prompt with several sentences is also scored sentence by sentence (only sentences the model reads as a subject request count), so a format instruction tacked onto a request does not dilute the subject. Without the model only the whole prompt is scored. No model file or trainer ships with the repo.
+6. **Reranker (optional).** When steps 3 to 5 attach nothing and the prompt reads as a subject request (intent ≥ 0.55), the hook sends the three nearest posts to a local cross-encoder, which reads the prompt and each post together. The best post is attached if its relevance logit is at least -1. Without the intent model or a running reranker this step is skipped. Setup:
+
+   ```sh
+   brew install llama.cpp
+   # bge-reranker-v2-m3 in GGUF form, about 640 MB
+   curl -L -o bge-reranker-v2-m3-Q8_0.gguf \
+     https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF/resolve/main/bge-reranker-v2-m3-Q8_0.gguf
+   llama-server -m bge-reranker-v2-m3-Q8_0.gguf --reranking --host 127.0.0.1 --port 18190 \
+     -c 8192 -ub 8192 -b 8192
+   ```
+
+   Run it from a scheduler with keep-alive (for example a launchd agent) so it survives a reboot. The server uses about 800 MB of memory.
+
+   On a 240-prompt test set labelled blind (120 subject requests, 120 work prompts), the reranker raised correct attachments from 92 to 96 of 120, with one more attachment on the 120 work prompts (3 to 4). On 300 of the owner's real work prompts the number of attachments stayed at 3. p95 hook latency rose by about 0.1 s, because the reranker is called only when the earlier steps attach nothing to a subject request.
 
 **Search is separate from the hook.** `xb search` and `xb_search` rank by similarity without the hook's vetoes and return the nearest posts (floor 0.50), because the reader asked and can judge. A result under the hook's floor is prefixed `(약한 일치)`: nearest post, usually unrelated.
 
@@ -188,6 +202,7 @@ Everything machine-specific is set through an environment variable.
 | `XB_HOOK_MAX` | `1` | Most references the hook attaches |
 | `XB_HOOK_RARITY` | `9.0` | How rare the shared words must be when the score alone is not enough |
 | `XB_OLLAMA` | `http://127.0.0.1:11434` | Local Ollama URL |
+| `XB_RERANK` | `http://127.0.0.1:18190` | Local reranker (`llama-server --reranking`); must be loopback |
 | `XB_MODEL` | `qwen3:32b` | Classification model |
 | `XB_KC_PREFIX` | `xb.x.` | Keychain service-name prefix |
 | `XB_KC_ACCOUNT` | `$USER` | Keychain account |

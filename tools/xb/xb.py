@@ -28,6 +28,8 @@ DATA = Path(os.environ.get("XB_DATA", Path.home() / ".local/share/xb"))
 VAULT = Path(os.environ.get("XB_VAULT", Path.home() / "xb-vault"))
 DB = DATA / "xb.sqlite"
 OLLAMA = os.environ.get("XB_OLLAMA", "http://127.0.0.1:11434")
+# Optional local cross-encoder (llama.cpp `llama-server --reranking`); absent means no second opinion.
+RERANK = os.environ.get("XB_RERANK", "http://127.0.0.1:18190")
 MODEL = os.environ.get("XB_MODEL", "qwen3:32b")
 KC_ACCOUNT = os.environ.get("XB_KC_ACCOUNT") or os.environ.get("USER", "xb")
 KC_PREFIX = os.environ.get("XB_KC_PREFIX", "xb.x.")
@@ -339,8 +341,12 @@ def ollama(prompt):
 
 
 def local_ollama():
+    return local_url(OLLAMA)
+
+
+def local_url(url):
     try:
-        u = urllib.parse.urlsplit(OLLAMA)
+        u = urllib.parse.urlsplit(url)
         return (u.scheme == "http" and u.hostname in {"localhost", "127.0.0.1", "::1"}
                 and not u.username and not u.password and u.path in {"", "/"}
                 and not u.query and not u.fragment and (u.port is None or 0 < u.port < 65536))
@@ -1607,6 +1613,7 @@ def query_views(query):
 
 def rank(con, query, strict=True):
     rank.dense = False  # set only when the scores returned are cosines
+    rank.loose = []     # strict calls: the nearest posts without vetoes, for the reranker
     start = time.monotonic()
     terms = query_terms(query)
     if not terms or set(terms) <= {"ai", "agent", "code", "coding", "tool", "model", "software", "system", "data"}:
@@ -1694,32 +1701,36 @@ def rank(con, query, strict=True):
         separated = (leader[0] >= DENSE_FLOOR and
                      leader[0] - (leaders[1][0] if len(leaders) > 1 else 0) >= DENSE_MARGIN)
         scored = []
+        loose = []
         for cosine, row, body, labels, eligible in dense:
             # Ineligible sources still count as competitors for the margin.
             # Removing one must not manufacture confidence in an unrelated post.
-            if not eligible or (strict and not required <= body):
+            if not eligible:
                 continue
+            vetoed = strict and not required <= body
             meta = {t for label in labels for t in label}
             unmatched = (set(terms) & meta) - body
             unmatched = {t for t in unmatched if not _matcher(t)(
                 without_urls(row["summary"]) + " " + without_urls(row["text"]))}
             independent = (separated and row["id"] == leader[1]["id"]
                            and not unmatched - CONCEPTS)
-            if strict and unmatched and not independent:
-                continue
+            vetoed = vetoed or (strict and unmatched and not independent)
             score = cosine + .10 * lex_scores.get(row["id"], 0) / best
             if independent:
                 # The unambiguous dense leader earns the same bounded bonus as
                 # a perfect lexical match, without requiring shared words.
                 score = cosine + .10
-            if score >= (SEMANTIC_FLOOR if strict else SEARCH_FLOOR):
+            if not vetoed and score >= (SEMANTIC_FLOOR if strict else SEARCH_FLOOR):
                 scored.append((len(set(terms) & body), score, row))
+            if strict and score >= SEARCH_FLOOR:
+                loose.append((len(set(terms) & body), score, row))
         if not strict:
             # Posts not embedded yet (new since the last `xb embed`) would vanish from a
             # search that asked for them; list their lexical matches as weak results.
             indexed = {c[0]["id"] for c in candidates}
             scored += [(overlap, SEARCH_FLOOR, row) for overlap, _, row in lexical if row["id"] not in indexed]
         rank.dense = True
+        rank.loose = heapq.nlargest(RERANK_TOP, loose, key=lambda x: x[1])
         return terms, heapq.nlargest(20, scored, key=lambda x: x[1])
     except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
         return (terms, lexical) if lexical is not None else lexical_rank(con, query, prepared)
@@ -1846,19 +1857,69 @@ def hook_confident(con, terms, hit):
         return False
 
 
+RERANK_TOP = 3        # nearest posts the reranker reads
+RERANK_FLOOR = -1.0   # bge-reranker-v2-m3 logit; on 300 real work prompts this added no attachment
+RERANK_INTENT = .55   # only prompts that read as a request about a subject
+
+
+def rerank_doc(row):
+    text = re.sub(r"\s+", " ", without_urls(plain(row["text"], 16000)))[:600]
+    return f"{plain(row['summary'], 1000)} — {text}"
+
+
+def rerank_scores(query, rows, timeout=1.5):
+    """Relevance logits from the local reranker, or None when it is absent or misbehaves."""
+    import urllib.request
+    if not rows or not local_url(RERANK):
+        return None
+    body = json.dumps({"query": plain(query, 4000), "documents": [rerank_doc(r) for r in rows]}).encode()
+    req = urllib.request.Request(RERANK.rstrip("/") + "/v1/rerank", body, {"Content-Type": "application/json"})
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        with opener.open(req, timeout=timeout) as response:
+            raw = response.read(65537)
+        if len(raw) > 65536:
+            return None
+        scores = [None] * len(rows)
+        for item in json.loads(raw)["results"]:
+            i, value = item["index"], float(item["relevance_score"])
+            if isinstance(i, int) and 0 <= i < len(rows) and math.isfinite(value):
+                scores[i] = value
+        return scores if None not in scores else None
+    except Exception:
+        return None
+
+
 def hook_hits(con, prompt):
     relative = float(os.environ.get("XB_HOOK_RELATIVE", HOOK_RELATIVE))
     if not math.isfinite(relative) or not 0 <= relative <= 1:
         relative = HOOK_RELATIVE
     maximum = min(20, max(0, int(os.environ.get("XB_HOOK_MAX", HOOK_MAX))))
     rank.intent = None
-    if attach_intent(prompt):
+    ranked = attach_intent(prompt)
+    if ranked:
         terms, scored = rank(con, prompt)
     else:
         terms, scored = query_terms(prompt), []
     qualified = [x for x in scored if x[1] >= relative * scored[0][1]] if scored else []
     keep = [x for x in qualified[:maximum] if hook_confident(con, terms, x)]
-    hook_hits.last = {"terms": len(terms), "passed": len(scored), "kept": len(keep),
+    reranked = None
+    intent = getattr(rank, "intent", None)
+    if (not keep and maximum and ranked and getattr(rank, "dense", False)
+            and intent is not None and intent >= RERANK_INTENT and getattr(rank, "loose", None)):
+        # The cosine gate misses posts a cross-encoder reading prompt and post together can vouch for.
+        loose = rank.loose[:RERANK_TOP]
+        scores = rerank_scores(prompt, [r for _, _, r in loose])
+        if scores:
+            best = max(range(len(scores)), key=scores.__getitem__)
+            reranked = round(scores[best], 2)
+            if scores[best] >= RERANK_FLOOR:
+                keep = [loose[best]]
+    hook_hits.last = {"terms": len(terms), "passed": len(scored), "kept": len(keep), "rerank": reranked,
                       "weights": [round(w, 1) for _, w, _ in scored[:maximum + 2]],
                       "relative_trimmed": len(scored) - len(qualified),
                       "cap_trimmed": max(0, len(qualified) - maximum)}

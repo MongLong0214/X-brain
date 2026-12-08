@@ -13,6 +13,7 @@ import itertools
 import json
 import math
 import os
+os.environ["XB_RERANK"] = "http://127.0.0.1:1"  # tests never reach a real reranker
 from pathlib import Path
 import random
 import re
@@ -399,7 +400,7 @@ class Proven(Fixture):
         rows = [json.loads(line) for line in xb.HOOK_LOG.read_text().splitlines()]
         self.assertEqual(len(rows), CASES)
         for row in rows:
-            self.assertEqual(set(row), {"at","terms","passed","kept","weights","ids","relative_trimmed","cap_trimmed"})
+            self.assertEqual(set(row), {"at","terms","passed","kept","weights","ids","relative_trimmed","cap_trimmed","rerank"})
             self.assertEqual(row['ids'], ['1'])
             self.assertEqual((row['terms'],row['passed'],row['kept']),(1,1,1))
             self.assertNotIn("blender", json.dumps(row))
@@ -597,6 +598,33 @@ class Violations(Fixture):
         for bad in (None, 7, [], [{'type':'text','text':3}], ''):
             self.assertEqual(hermes(bad), '')
         self.assertEqual(self.hook({'hook_event_name':'pre_llm_call','extra':'blender'}), '')
+
+    def test_V12c_reranker_rescues_only_subject_requests(self):
+        self.row(summary='blender guide')
+        row = self.con.execute('SELECT * FROM tweets').fetchone()
+        def fake_rank(con, prompt, strict=True):
+            xb.rank.dense, xb.rank.intent, xb.rank.loose = True, intent, [(1, .6, row)]
+            return ['blender'], []
+        calls = []
+        def fake_scores(query, rows, timeout=1.5):
+            calls.append(len(rows))
+            return score
+        with patch.object(xb, 'rank', fake_rank), patch.object(xb, 'rerank_scores', fake_scores):
+            for intent, score, attached, asked in ((.9, [0.5], True, True), (.9, [-3.0], False, True),
+                                                   (.9, None, False, True), (.3, [9.0], False, False),
+                                                   (None, [9.0], False, False)):
+                calls.clear()
+                hits = xb.hook_hits(self.con, 'blender tools for anatomy video')
+                self.assertEqual(bool(hits), attached, (intent, score))
+                self.assertEqual(bool(calls), asked, (intent, score))
+
+    def test_V12d_reranker_url_must_be_loopback(self):
+        self.row(summary='blender guide')
+        row = self.con.execute('SELECT * FROM tweets').fetchone()
+        with patch.object(xb, 'RERANK', 'http://example.com:18190'):
+            self.assertIsNone(xb.rerank_scores('blender', [row]))
+        with patch.object(xb, 'RERANK', 'http://127.0.0.1:1'):   # nothing listening: silent None
+            self.assertIsNone(xb.rerank_scores('blender', [row], timeout=.2))
 
     def test_V13_log_never_contains_prompt_for_any_row(self):
         self.row('blender')
