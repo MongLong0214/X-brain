@@ -303,6 +303,15 @@ class EmbeddingTests(Fixture):
             self.assertEqual(payload['keep_alive'], -1)
             response.read.assert_called_once_with(262145)
 
+    def test_classifier_pins_category_and_unloads(self):
+        with patch.object(xb.urllib.request, 'build_opener') as build:
+            response = build.return_value.open.return_value.__enter__.return_value
+            response.read.return_value = json.dumps({'response': '{"category": "other"}'}).encode()
+            xb.ollama('synthetic')
+            payload = json.loads(build.return_value.open.call_args.args[0].data)
+            self.assertEqual(payload['format']['properties']['category']['enum'], xb.CATEGORIES)
+            self.assertEqual(payload['keep_alive'], 0)
+
     def test_only_complete_known_korean_compounds_are_split(self):
         self.assertEqual(xb.query_terms('형식검증이'), ['formal', 'verification'])
         self.assertEqual(xb.query_terms('함수호출'), ['function', 'call'])

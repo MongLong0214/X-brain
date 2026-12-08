@@ -31,7 +31,7 @@ DB = DATA / "xb.sqlite"
 OLLAMA = os.environ.get("XB_OLLAMA", "http://127.0.0.1:11434")
 # Optional local cross-encoder (llama.cpp `llama-server --reranking`); absent means no second opinion.
 RERANK = os.environ.get("XB_RERANK", "http://127.0.0.1:18190")
-MODEL = os.environ.get("XB_MODEL", "qwen3:32b")
+MODEL = os.environ.get("XB_MODEL", "qwen3:8b")
 KC_ACCOUNT = os.environ.get("XB_KC_ACCOUNT") or os.environ.get("USER", "xb")
 KC_PREFIX = os.environ.get("XB_KC_PREFIX", "xb.x.")
 API = "https://api.x.com/2"
@@ -330,7 +330,14 @@ def ollama(prompt):
     import urllib.request
     if not local_ollama():
         raise ValueError("XB_OLLAMA must be a loopback HTTP server")
-    body = json.dumps({"model": MODEL, "prompt": prompt, "format": "json", "stream": False,
+    # The schema pins category to the fixed list (smaller models invent new ones) and
+    # keep_alive 0 frees the model's memory as soon as the batch's last call returns.
+    schema = {"type": "object", "required": ["category", "tags", "summary", "keywords"],
+              "properties": {"category": {"type": "string", "enum": CATEGORIES},
+                             "tags": {"type": "array", "items": {"type": "string"}},
+                             "summary": {"type": "string"},
+                             "keywords": {"type": "array", "items": {"type": "string"}}}}
+    body = json.dumps({"model": MODEL, "prompt": prompt, "format": schema, "stream": False, "keep_alive": 0,
                        "think": False, "options": {"temperature": 0.2, "num_ctx": 8192}}).encode()
     req = urllib.request.Request(f"{OLLAMA}/api/generate", data=body,
                                  headers={"Content-Type": "application/json"})

@@ -18,7 +18,7 @@ xb tags [--merge OLD NEW]    # category/tag counts; fold a duplicate tag into an
 - Writers take `xb.lock`; a second fetch/classify/export exits at once.
 - Data stays out of git: `xb.sqlite` and `daily.log` in `$XB_DATA` (default `~/.local/share/xb`); one note per post in `$XB_VAULT` (default `~/xb-vault`).
 - Credentials: macOS keychain items `<XB_KC_PREFIX><name>` (default prefix `xb.x.`, account `XB_KC_ACCOUNT`, default `$USER`). Each fetch refreshes the OAuth2 token and writes the rotated refresh token back right away, because X invalidates the old one. If refresh fails, the app needs re-authorisation. Item names: `client_id`, `client_secret`, `user_refresh`, `user_access`; the first authorisation (scopes `tweet.read users.read bookmark.read offline.access`) is done outside this tool, see the root README.
-- Classification uses only the local Ollama (`XB_MODEL`, default `qwen3:32b`); the script refuses a non-local `XB_OLLAMA`.
+- Classification uses only the local Ollama (`XB_MODEL`, default `qwen3:8b`); the script refuses a non-local `XB_OLLAMA`.
 - Schedule: run `xb-daily.sh` every 12 h from launchd or cron (not installed by this repo). It starts `ollama serve` only if Ollama is not already running and stops only the server it started.
 - The bookmarks endpoint returns only the most recent bookmarks (a few hundred), so older posts exist only in the DB.
 
@@ -34,7 +34,7 @@ Install: symlink `xb.sh` somewhere on PATH, e.g. `ln -s "$PWD/xb.sh" ~/.local/bi
 | `XB_HOOK_RARITY` | `9.0` | rarity the shared words must reach when the score alone is not enough |
 | `XB_HOOK_LOG` | `$XB_DATA/hook_log.jsonl` | prompt-hook usage log |
 | `XB_OLLAMA` | `http://127.0.0.1:11434` | local Ollama URL (non-local is refused) |
-| `XB_MODEL` | `qwen3:32b` | classification model |
+| `XB_MODEL` | `qwen3:8b` | classification model |
 | `XB_KC_PREFIX` | `xb.x.` | Keychain service-name prefix for X credentials |
 | `XB_KC_ACCOUNT` | `$USER` | Keychain account name |
 | `XB_OBSIDIAN_CLI` | `/Applications/Obsidian.app/Contents/MacOS/obsidian` | Obsidian CLI path |
