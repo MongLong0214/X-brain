@@ -1934,6 +1934,10 @@ def cmd_hook(args):
 
 MCP_TOOL = {
     "name": "xb_search",
+    "title": "Search saved X bookmarks",
+    # Lets MCP clients (e.g. Codex in non-interactive runs) call it without an approval prompt.
+    "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True,
+                    "openWorldHint": False},
     "description": ("Search the owner's saved X bookmarks: a local DB of recent posts. It holds names, "
                     "numbers and links newer than your training data. Call it when the task is about "
                     "choosing, adopting or researching a tool, product or technique, when the owner refers "
