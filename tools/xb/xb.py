@@ -1894,6 +1894,7 @@ RERANK_TOP = 3        # nearest posts the reranker reads
 RERANK_FLOOR = -1.0   # bge-reranker-v2-m3 logit; on 300 real work prompts this added no attachment
 RERANK_INTENT = .55   # only prompts that read as a request about a subject
 HINT_FLOOR = -6.0     # below this the nearest posts are not worth a line in front of the agent
+HINT_INTENT = .2      # replies and chatter ("괜찮아", "어때?") get no candidate lines
 HINTS = os.environ.get("XB_HOOK_HINTS", "1") != "0"
 
 
@@ -1966,7 +1967,7 @@ def hook_hits(con, prompt):
             reranked = round(scores[best], 2)
             if intent is not None and intent >= RERANK_INTENT and scores[best] >= RERANK_FLOOR:
                 keep = [loose[best]]
-            elif HINTS and scores[best] >= HINT_FLOOR:
+            elif HINTS and scores[best] >= HINT_FLOOR and (intent is None or intent >= HINT_INTENT):
                 # Not sure enough to attach a post: list the nearest ones in a line each and
                 # let the agent, a far better judge than these gates, decide.
                 hook_hits.hints = [loose[i][2] for i in order]
