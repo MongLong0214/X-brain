@@ -257,7 +257,9 @@ def cmd_fetch(args):
     full = args.full or marker.exists()
     marker.touch()
     me = api_get(bearer, "/users/me", {})["data"]["id"]
-    params = {"max_results": 100, "expansions": "author_id,attachments.media_keys",
+    # X bills per post read. A daily run sees a handful of new bookmarks, so read small
+    # pages and stop at the first post already stored; a full walk uses big pages.
+    params = {"max_results": 100 if full else 20, "expansions": "author_id,attachments.media_keys",
               "tweet.fields": TWEET_FIELDS, "user.fields": USER_FIELDS, "media.fields": MEDIA_FIELDS}
     fetched = new = 0
     pages = 0
@@ -269,8 +271,8 @@ def cmd_fetch(args):
         page_new = upsert_page(con, page)
         new += page_new
         token_next = page.get("meta", {}).get("next_token")
-        # Bookmarks come newest-saved first: a page with nothing new means we have caught up.
-        if not got or not token_next or (page_new == 0 and not full):
+        # Bookmarks come newest-saved first: once a page holds a post we already have, we have caught up.
+        if not got or not token_next or (page_new < len(got) and not full):
             break
         params["pagination_token"] = token_next
     con.execute("INSERT INTO runs VALUES (?,?,?,?)",
