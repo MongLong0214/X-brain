@@ -163,9 +163,13 @@ The hook prefers attaching nothing to attaching something wrong.
      -c 8192 -ub 8192 -b 8192
    ```
 
-   Run it from a scheduler with keep-alive (for example a launchd agent) so it survives a reboot. The server uses about 800 MB of memory.
+   Run it from a scheduler with keep-alive (for example a launchd agent) so it survives a reboot, at normal priority and with `--load-mode mlock`. A background-priority or paged-out server can take 10 s or more to answer after it sits idle, and the hook gives up after 1.5 s. The server uses about 800 MB of memory.
 
    On a 240-prompt test set labelled blind (120 subject requests, 120 work prompts), the reranker raised correct attachments from 92 to 96 of 120, with one more attachment on the 120 work prompts (3 to 4). On 300 of the owner's real work prompts the number of attachments stayed at 3. p95 hook latency rose by about 0.1 s, because the reranker is called only when the earlier steps attach nothing to a subject request.
+
+7. **Candidate lines (with the reranker).** When nothing is attached, but the reranker's best score among the three nearest posts is at least -6, the hook lists those posts in one line each: date, author, a one-line summary and the URL. The lines are labelled as automatic candidates the agent should use only if they bear on the request, and otherwise not mention. Judging relevance moves from these gates to the agent, which reads the whole request. `XB_HOOK_HINTS=0` turns this off.
+
+   On a 200-prompt set labelled blind (100 subject requests, 100 work prompts), the right post reached the agent for 89 of 100 requests, up from 78; candidate lines appeared on 16 of the 100 work prompts. In 180 real agent sessions (30 subject requests, 30 work prompts and 30 of the owner's real work prompts, each with and without candidate lines; that run used an earlier version without the -6 floor, which showed lines more often), the agent used the right post in 29 of 30 requests instead of 25, at 30% lower cost, because it searched less. On the 60 work prompts it used no bookmark either way.
 
 **Search is separate from the hook.** `xb search` and `xb_search` rank by similarity without the hook's vetoes and return the nearest posts (floor 0.50), because the reader asked and can judge. A result under the hook's floor is prefixed `(약한 일치)`: nearest post, usually unrelated.
 
@@ -203,6 +207,7 @@ Everything machine-specific is set through an environment variable.
 | `XB_HOOK_RARITY` | `9.0` | How rare the shared words must be when the score alone is not enough |
 | `XB_OLLAMA` | `http://127.0.0.1:11434` | Local Ollama URL |
 | `XB_RERANK` | `http://127.0.0.1:18190` | Local reranker (`llama-server --reranking`); must be loopback |
+| `XB_HOOK_HINTS` | `1` | `0` turns off candidate lines |
 | `XB_MODEL` | `qwen3:32b` | Classification model |
 | `XB_KC_PREFIX` | `xb.x.` | Keychain service-name prefix |
 | `XB_KC_ACCOUNT` | `$USER` | Keychain account |

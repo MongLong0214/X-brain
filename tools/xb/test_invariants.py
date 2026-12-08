@@ -400,7 +400,7 @@ class Proven(Fixture):
         rows = [json.loads(line) for line in xb.HOOK_LOG.read_text().splitlines()]
         self.assertEqual(len(rows), CASES)
         for row in rows:
-            self.assertEqual(set(row), {"at","terms","passed","kept","weights","ids","relative_trimmed","cap_trimmed","rerank"})
+            self.assertEqual(set(row), {"at","terms","passed","kept","weights","ids","relative_trimmed","cap_trimmed","rerank","hints"})
             self.assertEqual(row['ids'], ['1'])
             self.assertEqual((row['terms'],row['passed'],row['kept']),(1,1,1))
             self.assertNotIn("blender", json.dumps(row))
@@ -610,13 +610,38 @@ class Violations(Fixture):
             calls.append(len(rows))
             return score
         with patch.object(xb, 'rank', fake_rank), patch.object(xb, 'rerank_scores', fake_scores):
-            for intent, score, attached, asked in ((.9, [0.5], True, True), (.9, [-3.0], False, True),
-                                                   (.9, None, False, True), (.3, [9.0], False, False),
-                                                   (None, [9.0], False, False)):
+            # intent, reranker scores -> attached post, candidate lines
+            for intent, score, attached, hinted in ((.9, [0.5], True, False), (.9, [-3.0], False, True),
+                                                    (.9, [-7.0], False, False), (.9, None, False, False),
+                                                    (.3, [9.0], False, True), (None, [9.0], False, True)):
                 calls.clear()
                 hits = xb.hook_hits(self.con, 'blender tools for anatomy video')
                 self.assertEqual(bool(hits), attached, (intent, score))
-                self.assertEqual(bool(calls), asked, (intent, score))
+                self.assertEqual(bool(xb.hook_hits.hints), hinted, (intent, score))
+                self.assertEqual(calls, [1], (intent, score))
+            with patch.object(xb, 'HINTS', False):
+                intent, score = .3, [9.0]
+                xb.hook_hits(self.con, 'blender tools for anatomy video')
+                self.assertEqual(xb.hook_hits.hints, [])
+
+    def test_V12e_candidate_lines_are_short_labelled_and_escaped(self):
+        self.row(summary='blender guide [x](javascript:alert) ' + 'y'*300)
+        row = self.con.execute('SELECT * FROM tweets').fetchone()
+        text = xb.hint_lines([row])
+        self.assertTrue(text.startswith('X 북마크 후보 (자동 검색이라 무관할 수 있음.'))
+        self.assertIn('무관하면 언급하지 말 것', text)
+        line = text.splitlines()[1]
+        self.assertLess(len(line), 260)
+        self.assertNotIn('[x](', line)
+        def fake_rank(con, prompt, strict=True):
+            xb.rank.dense, xb.rank.intent, xb.rank.loose = True, .3, [(1, .6, row)]
+            return ['blender'], []
+        with patch.object(xb, 'rank', fake_rank), patch.object(xb, 'rerank_scores', lambda q, r, timeout=1.5: [-2.0]):
+            out = json.loads(self.hook({'prompt': 'blender tools for anatomy video'}))
+            self.assertEqual(out['hookSpecificOutput']['additionalContext'], text)
+            hermes = json.loads(self.hook({'hook_event_name': 'pre_llm_call',
+                                           'extra': {'user_message': 'blender tools for anatomy video'}}))
+            self.assertEqual(hermes, {'context': text})
 
     def test_V12d_reranker_url_must_be_loopback(self):
         self.row(summary='blender guide')
