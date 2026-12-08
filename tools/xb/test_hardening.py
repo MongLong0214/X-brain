@@ -3,6 +3,7 @@ import argparse
 import io
 import json
 import os
+os.environ["XB_RERANK"] = "http://127.0.0.1:1"  # tests never reach a real reranker
 import stat
 import subprocess
 import sys
