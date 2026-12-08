@@ -108,6 +108,15 @@ class EmbeddingTests(Fixture):
         self.index('1', cosine=.72)
         self.assertEqual(self.semantic(query), ['1'])
 
+    def test_lexical_fallback_needs_rare_shared_words(self):
+        # No index: scores are lexical weights, not cosines, so only rarity can pass the hook.
+        self.row('1', tags=['3d', 'blender'], summary='Blender geometry nodes tutorial')
+        for i in range(2, 152):
+            self.row(str(i), tags=['other', 'cooking'], summary=f'Cooking recipe number {i}')
+        with patch.object(xb, 'HOOK_RARITY', 9.0):
+            self.assertEqual(self.ids('blender'), [])
+            self.assertEqual(self.ids('blender geometry nodes tutorial'), ['1'])
+
     def test_prose_feedback_abstains_before_embedding(self):
         self.row(tags=['seo', 'style'], summary='SEO prose voice style sentence reads')
         self.index()

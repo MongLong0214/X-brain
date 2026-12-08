@@ -42,7 +42,7 @@ MEDIA_FIELDS = "type,url,preview_image_url,variants"
 
 def kc_get(name):
     import subprocess
-    r = subprocess.run(["security", "find-generic-password", "-s", KC_PREFIX + name, "-w"],
+    r = subprocess.run(["security", "find-generic-password", "-a", KC_ACCOUNT, "-s", KC_PREFIX + name, "-w"],
                        capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit(f"keychain item {KC_PREFIX}{name} missing")
@@ -54,6 +54,8 @@ def kc_set(name, value):
     # Fed through `security -i` on stdin so the secret never appears in argv/ps.
     if not re.fullmatch(r"[A-Za-z0-9._~\-]+", value):
         sys.exit(f"refusing to store unexpected token format for {name}")
+    if not re.fullmatch(r"[A-Za-z0-9._@\-]+", KC_ACCOUNT + KC_PREFIX + name):
+        sys.exit("XB_KC_ACCOUNT and XB_KC_PREFIX may only contain letters, digits and . _ @ -")
     cmd = f"add-generic-password -U -a {KC_ACCOUNT} -s {KC_PREFIX}{name} -w {value}\n"
     r = subprocess.run(["security", "-i"], input=cmd, capture_output=True, text=True)
     if r.returncode != 0 or "error" in (r.stderr + r.stdout).lower():
@@ -65,11 +67,19 @@ def kc_set(name, value):
 def http(method, url, headers=None, data=None):
     import urllib.request
     req = urllib.request.Request(url, method=method, headers=headers or {}, data=data)
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None  # a redirect would carry the bearer or Basic header to another origin
+
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=30) as r:
             return r.status, dict(r.headers), json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
-        body = e.read()
+        try:
+            body = e.read()
+        except Exception:
+            body = b""  # an error response without a body
         try:
             body = json.loads(body)
         except ValueError:
@@ -168,9 +178,21 @@ def without_urls(value):
     return re.sub(r"https?://\S+", " ", plain(value), flags=re.I)
 
 
+def _private(path, mode):
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def db():
+    fresh_dir, fresh_db = not DATA.exists(), not DB.exists()
     DATA.mkdir(parents=True, exist_ok=True)
+    if fresh_dir:
+        _private(DATA, 0o700)  # bookmarks are private; never loosen a directory the user set up
     con = sqlite3.connect(DB)
+    if fresh_db:
+        _private(DB, 0o600)
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
     return con
@@ -225,6 +247,12 @@ def cmd_import(args):
 def cmd_fetch(args):
     con = db()
     bearer = refresh_token()
+    # Pages commit one by one and a normal run stops at the first page with nothing new,
+    # so a run that died midway would never revisit the pages after it. The marker makes
+    # the next run walk everything once.
+    marker = DATA / "fetch.incomplete"
+    full = args.full or marker.exists()
+    marker.touch()
     me = api_get(bearer, "/users/me", {})["data"]["id"]
     params = {"max_results": 100, "expansions": "author_id,attachments.media_keys",
               "tweet.fields": TWEET_FIELDS, "user.fields": USER_FIELDS, "media.fields": MEDIA_FIELDS}
@@ -239,12 +267,13 @@ def cmd_fetch(args):
         new += page_new
         token_next = page.get("meta", {}).get("next_token")
         # Bookmarks come newest-saved first: a page with nothing new means we have caught up.
-        if not got or not token_next or (page_new == 0 and not args.full):
+        if not got or not token_next or (page_new == 0 and not full):
             break
         params["pagination_token"] = token_next
     con.execute("INSERT INTO runs VALUES (?,?,?,?)",
                 (dt.datetime.now().isoformat(timespec="seconds"), fetched, new, f"pages={pages}"))
     con.commit()
+    marker.unlink(missing_ok=True)
     total = con.execute("SELECT count(*) FROM tweets").fetchone()[0]
     print(f"fetched {fetched} in {pages} page(s), new {new}, total {total}")
 
@@ -331,7 +360,11 @@ def cmd_classify(args):
         if not isinstance(r['id'], str) or not r['id']:
             continue
         body_text = without_urls(r["text"]).strip()
-        media_only = len(body_text) < 15 and not string_list(r["links"])
+        try:
+            has_media = bool(json.loads(r["media"] or "[]"))
+        except (ValueError, TypeError):
+            has_media = False
+        media_only = len(body_text) < 15 and not string_list(r["links"]) and (has_media or not body_text)
         if media_only:
             # Image/video-only post: the model has nothing to read and invents a summary.
             out = {"category": "other", "tags": ["media-only"],
@@ -424,17 +457,31 @@ def vault_rel(p):
     """Path of p relative to the vault root (the nearest parent holding .obsidian)."""
     for parent in [p, *p.parents]:
         if (parent / ".obsidian").is_dir():
-            return p.relative_to(parent).as_posix()
-    return p.name
+            rel = p.relative_to(parent).as_posix()
+            return "" if rel == "." else rel
+    return ""  # no Obsidian vault above: the folder itself will be opened as the vault
+
+
+def _under(rel, name):
+    return f"{rel}/{name}" if rel else name
 
 
 def write_if_changed(path, body):
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and path.read_text() == body:
         return 0
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(body)
-    tmp.replace(path)
+    import tempfile
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(body)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return 1
 
 
@@ -485,7 +532,7 @@ def post_note(r, path):
         "",
         f"> [!abstract] {r['summary']}" if r["summary"] else "> [!warning] 아직 분류 전",
         "",
-        r["text"] or "",
+        re.sub(rf"(?m)^{re.escape(USER_SECTION)}[ \t]*$", "\\\\" + USER_SECTION, r["text"] or ""),
         "",
         f"[[categories/{cat}|{CATEGORY_KO.get(cat, cat)}]] · [원문]({r['url']}) · @{r['username']} · {date}",
     ]
@@ -677,8 +724,8 @@ def ensure_vault_config(rel):
 
     def bookmarks(d):
         items = d.setdefault("items", [])
-        if not any(i.get("path") == f"{rel}/Home.md" for i in items):
-            items.insert(0, {"type": "file", "ctime": int(time.time() * 1000), "path": f"{rel}/Home.md",
+        if not any(i.get("path") == _under(rel, "Home.md") for i in items):
+            items.insert(0, {"type": "file", "ctime": int(time.time() * 1000), "path": _under(rel, "Home.md"),
                              "title": "X 북마크"})
         return d
 
@@ -705,8 +752,8 @@ def vault_check():
         for target in WIKILINK.findall(text):
             t = target.strip().rstrip("\\")
             base = t[:-3] if t.endswith(".md") else t
-            full = f"{vault_rel(VAULT)}/{base}"
-            if not ({base, full, t, f"{vault_rel(VAULT)}/{t}"} & (stems | files)):
+            full = _under(vault_rel(VAULT), base)
+            if not ({base, full, t, _under(vault_rel(VAULT), t)} & (stems | files)):
                 problems.append(f"unresolved [[{t}]] in {src}")
             incoming[base.rsplit("/", 1)[-1]] = incoming.get(base.rsplit("/", 1)[-1], 0) + 1
         if src.startswith("posts/") and not re.search(r"^category: \S+", text, re.M):
@@ -743,27 +790,33 @@ def cmd_check(args):
         sys.exit(1)
 
 
+def _slug(value, extra="-."):
+    """A path component from untrusted text: no separators, no dot-only names."""
+    out = re.sub(rf"[^A-Za-z0-9_{re.escape(extra)}]", "_", plain(str(value) if value is not None else "", 80)).strip(".")
+    return out or "_"
+
+
 def cmd_export(args):
     con = db()
     posts = VAULT / "posts"
+    if not VAULT.exists():
+        VAULT.mkdir(parents=True)
+        _private(VAULT, 0o700)
     rel = vault_rel(VAULT)
     n = 0
     by_cat = {}
     rows = con.execute("SELECT * FROM tweets ORDER BY created_at DESC").fetchall()
     for r in rows:
         tags = json.loads(r["tags"] or "[]")
-        cat = tags[0] if tags else "unsorted"
-        name = f"{(r['created_at'] or '')[:10]}-{r['username']}-{r['id']}.md"
+        cat = _slug(tags[0], "-") if tags else "unsorted"
+        name = f"{_slug((r['created_at'] or '')[:10])}-{_slug(r['username'])}-{_slug(r['id'])}.md"
         path = posts / name
         by_cat.setdefault(cat, []).append((name[:-3], r))
         n += write_if_changed(path, post_note(r, path))
-    # The 11-29 first export wrote posts flat in the vault folder; those copies are superseded by posts/.
-    # Notes under posts/ are never deleted: the DB keeps every bookmark, and they may hold the owner's 메모.
-    stale = [p for p in VAULT.glob("*.md") if GENERATED_POST.match(p.name) and (posts / p.name).exists()]
-    for p in stale:
-        p.unlink()
+    # Notes are never deleted: the DB keeps every bookmark, and a note may hold the owner's own text.
+    stale = []
 
-    n += write_if_changed(VAULT / BASE_FILE, base_yaml(f"{rel}/posts"))
+    n += write_if_changed(VAULT / BASE_FILE, base_yaml(_under(rel, "posts")))
     for cat, items in by_cat.items():
         ko = CATEGORY_KO.get(cat, cat)
         lines = ["---", f"aliases: [{yaml_str(ko)}]", "tags: [x-category]", f"count: {len(items)}", "---", "",
@@ -783,11 +836,15 @@ def cmd_export(args):
     home = ["---", "cssclasses: [x-home]", "---", "",
             f"> [!info] 총 **{len(rows)}**개 · 분류 {done}개 · 마지막 수집 {last['at'][:16].replace('T', ' ') if last else '-'}"
             f" (새 글 {last['new'] if last else 0}개)",
-            "> 매일 07:30·19:30 자동 수집. 터미널 검색: `xb search \"<질의>\"`",
+            "> 터미널 검색: `xb search \"<질의>\"`",
             "", "## 분류", "", "| 분류 | 개수 |", "|---|---|"]
     home += [f"| [[categories/{c}\\|{CATEGORY_KO.get(c, c)}]] | {len(v)} |" for c, v in cats]
     home += ["", "## 최근 저장", "", f"![[{BASE_FILE}#최근 저장]]", "", "## 안 읽음", "", f"![[{BASE_FILE}#안 읽음]]", ""]
-    n += write_if_changed(VAULT / "Home.md", "\n".join(home) + "\n")
+    home_path = VAULT / "Home.md"
+    if home_path.exists() and "cssclasses: [x-home]" not in home_path.read_text(errors="replace"):
+        print(f"kept your own {home_path}; the dashboard was not written", file=sys.stderr)
+    else:
+        n += write_if_changed(home_path, "\n".join(home) + "\n")
     n += ensure_vault_config(rel)
     print(f"exported {n} changed file(s) to {VAULT} ({len(rows)} posts, {len(by_cat)} categories, removed {len(stale)})")
 
@@ -1549,6 +1606,7 @@ def query_views(query):
 
 
 def rank(con, query, strict=True):
+    rank.dense = False  # set only when the scores returned are cosines
     start = time.monotonic()
     terms = query_terms(query)
     if not terms or set(terms) <= {"ai", "agent", "code", "coding", "tool", "model", "software", "system", "data"}:
@@ -1656,6 +1714,12 @@ def rank(con, query, strict=True):
                 score = cosine + .10
             if score >= (SEMANTIC_FLOOR if strict else SEARCH_FLOOR):
                 scored.append((len(set(terms) & body), score, row))
+        if not strict:
+            # Posts not embedded yet (new since the last `xb embed`) would vanish from a
+            # search that asked for them; list their lexical matches as weak results.
+            indexed = {c[0]["id"] for c in candidates}
+            scored += [(overlap, SEARCH_FLOOR, row) for overlap, _, row in lexical if row["id"] not in indexed]
+        rank.dense = True
         return terms, heapq.nlargest(20, scored, key=lambda x: x[1])
     except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
         return (terms, lexical) if lexical is not None else lexical_rank(con, query, prepared)
@@ -1699,8 +1763,8 @@ def fmt_hit(r, width=120, source=0):
     except (IndexError, KeyError):
         stored = None  # the embedding path selects fewer columns
     for link in string_list(stored)[:4]:
-        link = re.sub(r"[\s<>\x00-\x1f]", "", plain(link, 300))
-        if link.startswith(("https://", "http://")):
+        link = plain(link, 300).strip()
+        if link.startswith(("https://", "http://")) and not re.search(r"[\s<>\x00-\x1f]", link):
             links.append(urllib.parse.quote(link, safe=":/?=&.%~@_-#"))
     return line + (f"\n  원문: {body}" if body else "") + (f"\n  링크: {' '.join(links)}" if links else "")
 
@@ -1738,16 +1802,21 @@ def search_text(query, n=8):
     finally:
         con.close()
     # Below the hook's floor a result is only the nearest post, not a match.
-    return "\n".join(("" if score >= SEMANTIC_FLOOR else "(약한 일치) ") + fmt_hit(r, source=SOURCE_CHARS)
+    return "\n".join(("" if score >= SEMANTIC_FLOOR or not getattr(rank, "dense", False) else "(약한 일치) ") + fmt_hit(r, source=SOURCE_CHARS)
                      for (score, _), r in zip(top, keep)) if keep else "no matching bookmarks"
 
 
 def cmd_search(args):
+    if not DB.exists():
+        sys.exit(f"no bookmark database at {DB} yet; run `xb fetch` or `xb import` first")
     print(search_text(args.query, args.n))
 
 
 HOOK_SCORE = 0.79   # a match this close needs no shared words
-HOOK_RARITY = 9.0   # otherwise the shared words must be rare across the DB
+try:
+    HOOK_RARITY = max(0.0, float(os.environ.get("XB_HOOK_RARITY", "9.0")))
+except ValueError:
+    HOOK_RARITY = 9.0  # otherwise the shared words must be rare across the DB (scale: sum of ln(N/df))
 
 
 def hook_confident(con, terms, hit):
@@ -1762,15 +1831,15 @@ def hook_confident(con, terms, hit):
     # work chatter: the bar slides from HOOK_SCORE down to the search floor.
     intent = getattr(rank, "intent", None)
     ease = 0.0 if intent is None else max(0.0, min(1.0, (intent - .4) / .4))
-    if score >= HOOK_SCORE - (HOOK_SCORE - SEMANTIC_FLOOR) * ease:
-        return True
+    if getattr(rank, "dense", False) and score >= HOOK_SCORE - (HOOK_SCORE - SEMANTIC_FLOOR) * ease:
+        return True  # lexical fallback scores are not on this scale; they need the rarity proof below
     try:
-        own = " ".join(plain(row[k]) for k in ("text", "summary", "tags"))
+        own = " ".join(plain(row[k]) for k in ("text", "summary", "tags", "keywords"))
         shared = [_matcher(t) for t in terms if _matcher(t)(own)]
         if not shared:
             return False
         bodies = [" ".join(plain(v) for v in r)
-                  for r in con.execute("SELECT text, summary, tags FROM tweets")]
+                  for r in con.execute("SELECT text, summary, tags, keywords FROM tweets")]
         return sum(math.log(len(bodies) / max(1, sum(1 for b in bodies if m(b))))
                    for m in shared) >= HOOK_RARITY
     except (sqlite3.Error, ValueError, TypeError, KeyError, IndexError):
@@ -1801,6 +1870,9 @@ HOOK_MAX = 1
 HOOK_LOG = Path(os.environ.get("XB_HOOK_LOG", DATA / "hook_log.jsonl"))
 
 
+HOOK_LOG_MAX = 5 * 1024 * 1024  # stop appending past this; hook-review reads the tail
+
+
 def log_id(ident):
     if isinstance(ident, str) and ident.isascii() and ident.isdecimal():
         return ident[:32]
@@ -1818,7 +1890,8 @@ def log_hook(hits):
         # O_NONBLOCK handles FIFOs; O_NOFOLLOW rejects symlinks; fstat protects
         # against a path changing between an earlier check and open.
         fd = os.open(HOOK_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW, 0o600)
-        if stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_size < HOOK_LOG_MAX:
             os.write(fd, (json.dumps(rec) + "\n").encode())
     except OSError:
         pass
@@ -1991,6 +2064,8 @@ def cmd_hook_review(args):
 def cmd_stats(args):
     con = db()
     total, done = con.execute("SELECT count(*), count(classified_at) FROM tweets").fetchone()
+    if total > 10000:
+        print(f"warning: lookup reads at most 10,000 posts; {total - 10000} are not searchable", file=sys.stderr)
     last = con.execute("SELECT * FROM runs ORDER BY at DESC LIMIT 1").fetchone()
     print(f"total {total}, classified {done}, last run {dict(last) if last else None}")
 
@@ -2021,7 +2096,7 @@ def single_run():
     Two classifiers once ran over the same queue (launchd 19:30 + a manual full run)."""
     import fcntl
     DATA.mkdir(parents=True, exist_ok=True)
-    fh = open(DATA / "xb.lock", "w")
+    fh = os.fdopen(os.open(DATA / "xb.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+")
     try:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:

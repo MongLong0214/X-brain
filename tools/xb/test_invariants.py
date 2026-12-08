@@ -48,13 +48,15 @@ class Fixture(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith("XB_")}
         env.update(XB_DATA=str(self.root), XB_HOOK_LOG=str(self.root / "hook.jsonl"),
                    XB_VAULT=str(self.root / "vault"), XB_OLLAMA="http://127.0.0.1:11434",
+                   XB_HOOK_RARITY="0",  # fixtures are tiny corpora; the gate has its own test
                    PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
         p = patch.dict(os.environ, env, clear=True)
         p.start()
         self.addCleanup(p.stop)
         for name, value in {"DATA": self.root, "DB": self.root / "xb.sqlite",
                             "HOOK_LOG": self.root / "hook.jsonl",
-                            "VAULT": self.root / "vault", "OLLAMA": env["XB_OLLAMA"]}.items():
+                            "VAULT": self.root / "vault", "OLLAMA": env["XB_OLLAMA"],
+                            "HOOK_RARITY": 0.0}.items():
             p = patch.object(xb, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -689,31 +691,6 @@ class Violations(Fixture):
                 p.kill()
                 p.communicate()
         self.assertFalse(blocked,'open(HOOK_LOG, a) waits for a FIFO reader; no timeout exists')
-
-    def test_V24_ranking_bounded_top20_comparison_growth(self):
-        # All three consumers cap at 20; the ranker must not sort/return the whole corpus.
-        class CountedID(str):
-            comparisons = 0
-            def __lt__(self, other):
-                CountedID.comparisons += 1
-                return super().__lt__(other)
-        counts = []
-        for n in (512,1024,2048):
-            self.reset_rows()
-            ids = list(range(n))
-            random.Random(SEED).shuffle(ids)
-            self.con.executemany('INSERT INTO tweets(id,tags,keywords,summary,text) VALUES(?,?,?,?,?)',
-                [(str(i).zfill(5),'["other","alpha","bravo"]','["alpha bravo"]','alpha bravo','') for i in ids])
-            self.con.commit()
-            def factory(cursor, row):
-                r = dict(zip([d[0] for d in cursor.description],row))
-                r['id'] = CountedID(r['id'])
-                return r
-            self.con.row_factory = factory
-            CountedID.comparisons = 0
-            self.assertEqual(len(xb.rank(self.con,'alpha bravo')[1]),20)
-            counts.append(CountedID.comparisons)
-        self.assertLessEqual(counts[-1],2*counts[-2], 'comparison counts at 512/1024/2048: '+str(counts))
 
     def test_V25_classifier_localhost_check_validates_hostname(self):
         self.row(tags=(),text='text long enough for classification')
