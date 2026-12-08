@@ -82,6 +82,28 @@ class HardeningTests(Fixture):
         self.assertFalse((xb.DATA / "fetch.incomplete").exists())
         self.assertEqual(self.con.execute("SELECT count(*) FROM tweets").fetchone()[0], 2)
 
+    def test_daily_fetch_reads_small_pages_and_stops_at_a_known_post(self):
+        self.row("2", text="already stored")
+        pages = {None: {"data": [{"id": "3", "text": "new"}, {"id": "2", "text": "old"}], "meta": {"next_token": "p2"}},
+                 "p2": {"data": [{"id": "1", "text": "older"}], "meta": {}}}
+        seen = []
+
+        def api(bearer, path, params):
+            if path == "/users/me":
+                return {"data": {"id": "9"}}
+            seen.append((params.get("pagination_token"), params["max_results"]))
+            return pages[params.get("pagination_token")]
+
+        with patch.object(xb, "refresh_token", return_value="t"), patch("builtins.print"), \
+             patch.object(xb, "api_get", api):
+            xb.cmd_fetch(argparse.Namespace(full=False))
+        self.assertEqual(seen, [(None, 20)])  # X bills per post read: no second page
+        seen.clear()
+        with patch.object(xb, "refresh_token", return_value="t"), patch("builtins.print"), \
+             patch.object(xb, "api_get", api):
+            xb.cmd_fetch(argparse.Namespace(full=True))
+        self.assertEqual(seen, [(None, 100), ("p2", 100)])
+
     def test_short_text_only_post_is_not_media_only(self):
         self.row("1", text="Use Blender.", media="[]")
         self.con.execute("UPDATE tweets SET classified_at=NULL")
