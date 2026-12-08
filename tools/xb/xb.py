@@ -10,6 +10,7 @@ import heapq
 import html
 import hashlib
 import datetime as dt
+import functools
 import json
 import math
 import os
@@ -336,7 +337,7 @@ def ollama(prompt):
         def redirect_request(self, *args, **kwargs):
             return None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    with opener.open(req, timeout=300) as r:
+    with open_local(opener, req, 300) as r:
         return json.loads(json.loads(r.read())["response"])
 
 
@@ -1097,13 +1098,20 @@ def query_terms(query):
     return list(_terms(plain(query, 16000)))[:128]
 
 
+@functools.lru_cache(maxsize=4096)  # one compiled pattern per term, not one per candidate
 def _matcher(term, particles=True):
     variants = [term] + [ko for ko, en in KO_EN.items() if en == term]
     variants += [en for en, target in EN_ALIAS.items() if target == term]
     suffix = "(?:" + "|".join(KO_ENDINGS) + ")?" if particles else ""
     rx = re.compile(r"(?<![^\W_])(?:" + "|".join(re.escape(v) for v in variants)
                     + r")(?:s|es)?" + suffix + r"(?![^\W_])")
-    return lambda text: bool(rx.search(normalize_text(plain(text)).replace("-", " ").replace("_", " ")))
+    match = lambda text: bool(rx.search(matcher_text(text)))
+    match.rx = rx  # for callers that normalize many texts once and test many terms
+    return match
+
+
+def matcher_text(text):
+    return normalize_text(plain(text)).replace("-", " ").replace("_", " ")
 
 
 # Tool names remain conjunctive even if the other tool is absent from the DB.
@@ -1139,7 +1147,7 @@ def work_followup(prompt):
     if re.search(
         r"(?:아까|이전|방금|지난번).{0,100}(?:반영|넣|들어|적용|수정|구현).{0,40}(?:맞|마자|됐|했|있|거)|"
         r"(?:만|만더)(?:없애|지우|제거|바꾸|고치|추가|넣).{0,16}(?:돼|되는|되나|되겠|될까)|"
-        r"(?:리뷰|검토|테스트|ci)(?:에서|가|로).{0,20}(?:잡히|잡아|걸러|걸리)|"
+        r"(?:리뷰|검토|테스트|ci)(?:에서|가|로)[^0-9]{0,20}(?:잡히|잡아|걸러|걸리(?!는데))|"
         r"(?:정상인지|제대로됐는지|잘됐는지|반영됐는지|들어갔는지).{0,20}(?:확인|체크|점검)|"
         r"(?:제출|보고|전달|공유)(?:하라는데|해야한다는데|하는건가|하라는거)", compact):
         return True
@@ -1152,7 +1160,7 @@ def work_followup(prompt):
         r"\b(?:check|verify)\b.{0,30}\b(?:this|that|the)\b.{0,30}\b(?:works|valid)\b|"
         r"\b(?:they say|we (?:have|need) to)\b.{0,40}\bsubmit\b", q):
         return True
-    if re.search(r"(?:^|\s)(?:이거|그거|저거|그|저|해당)\s*.{0,24}(?:필요해|필요한|필요있|써야|맞아|맞지)", q):
+    if re.search(r"(?:^|\s)(?:이거|그거|저거|그|저|해당)(?=\s|$)\s*.{0,24}(?:필요해|필요한|필요있|써야|맞아|맞지)", q):
         return True
     # A literal tool invocation asks for its output, not an article about tools.
     if re.search(r"^(?:(?:please|just|can you|could you)\s+)*(?:call|invoke|execute|run)\b"
@@ -1168,7 +1176,7 @@ def work_followup(prompt):
         return True
     # Progress/delegation is local control unless it supplies another subject
     # or asks a substantive question. Ignore product names in this decision.
-    if (re.search(r"(?:진행|자율|쭉|알아서|계속|이어가|마무리해|처리해)", compact)
+    if (re.search(r"(?:진행|자율(?!성)|쭉|알아서|계속|이어가|마무리해|처리해)", compact)
             or re.search(r"\b(?:keep going|keep at it|carry on|go on|proceed|handle|take care of|finish it|move along)\b", q)):
         subjects = set(query_terms(q)) - NAMES
         subjects -= {"state", "review", "report", "deployment", "channel", "tool", "api", "mcp"}
@@ -1227,6 +1235,10 @@ def attach_intent(prompt):
         return False
     if re.fullmatch(r"\s*(?:ᄋᄋ|ᄋᄏ|네|응|확인)(?:\s*확인)?[.!\s]*", q):
         return False
+    # Checking that a change landed ("수정된거 맞아?") is about this work, not a subject.
+    if re.search(r"(?:수정|반영|적용|배포|머지|업데이트|변경|고친|추가|삭제)(?:된|됐|한|했)?\s*(?:거|게|건)?\s*"
+                 r"(?:맞(?:아|지|나|냐|죠)|맞는\s*(?:거|지))", q):
+        return False
     # Feedback on this conversation's prose is not a request for background
     # research, even when the passage mentions a well-known technical topic.
     if re.search(r"\b(?:(?:the way|how) (?:this|that|it) reads|(?:this|that|it) reads (?:like|better)|(?:sentence|paragraph|prose|tone|wording|phrasing|draft|explanation)\b.{0,80}\b(?:reads|sounds|feels|flows|clunky|stiff|formal|boastful)|(?:change|soften|adjust) (?:just |only |the )*(?:tone|wording))\b", q):
@@ -1264,7 +1276,7 @@ def attach_intent(prompt):
         return False
     # Publishing an existing change and opening a supplied link are local
     # operations, even when their names resemble a bookmark topic.
-    if re.search(r"\b(?:pr|pull request)\b.{0,30}(?:올려|보내|열어|만들어|만들자)|\b(?:open|create|submit|merge)\s+(?:the\s+|a\s+)?(?:pr|pull request)\b", q):
+    if re.search(r"\b(?:pr|pull request)\b.{0,30}(?:올려|(?<!내)보내|열어|만들어|만들자)|\b(?:open|create|submit|merge)\s+(?:the\s+|a\s+)?(?:pr|pull request)\b", q):
         return False
     if re.search(r"(?:링크|url).{0,30}(?:열어|열기|접속해)|\bopen\s+(?:this|the|that)\s+(?:link|url)\b", q):
         return False
@@ -1273,7 +1285,7 @@ def attach_intent(prompt):
     # Reply drafting and quoted conversations need no unrelated background recall.
     if re.search(r"(?:답글|댓글|reply|comment).{0,80}(?:답해|답장|고맙|한 ?문장|줄여|써줘|reply|respond)|(?:reply|respond|write|draft).{0,40}(?:comment|tweet)|번역(?:해|만)", q):
         return False
-    if re.search(r"(?:상태만|결과만|진행 ?상황|어디까지|됐어\?|됐는지|중인지|종료해|세션.{0,8}상태|커밋해|푸시해|로그.{0,12}확인|여기까지|내일.{0,12}이어|다음에|나중에\s*할게|\b(?:status update|file status|are you done|git status|git diff|wait for my)\b)", q):
+    if re.search(r"(?:상태만|결과만|진행 ?상황|어디까지(?!\s*(?:된대|된다는|가능하대|지원))|됐어\?|됐는지|중인지|종료해|세션.{0,8}상태|커밋해|푸시해|로그.{0,12}확인|여기까지|내일.{0,12}이어|다음에|나중에\s*할게|\b(?:status update|file status|are you done|git status|git diff|wait for my)\b)", q):
         return False
     if not subject_request and re.search(r"(?:다 ?끝났|끝났어|완료됐)", q):
         return False
@@ -1474,13 +1486,16 @@ def unit_vector(values):
     return array("f", (v / norm for v in values))
 
 
+_DOT = getattr(math, "sumprod", None)  # Python 3.12+: a dot product in C
+
+
 def stored_vector(blob):
     if not isinstance(blob, bytes) or len(blob) != 4096:
         raise ValueError("invalid stored vector")
     vector = array("f", blob)
     # array('f') already guarantees numeric elements. Validate its norm once;
     # rechecking types and renormalizing every component on every query is waste.
-    norm2 = math.hypot(*vector) ** 2
+    norm2 = _DOT(vector, vector) if _DOT else math.hypot(*vector) ** 2
     if not math.isfinite(norm2) or not .99 <= norm2 <= 1.01:
         raise ValueError("invalid stored vector norm")
     return vector
@@ -1490,7 +1505,19 @@ def vector_similarity(query, vector, query_norm2):
     # dot(a,b) = (||a||² + ||b||² - ||a-b||²)/2. These stdlib primitives
     # run their arithmetic in C, avoiding 1,024 Python multiplications per view.
     # Use the actual norms: stored float32 unit vectors are not exactly norm 1.
+    if _DOT:
+        return _DOT(query, vector)
     return (query_norm2 + math.hypot(*vector) ** 2 - math.dist(query, vector) ** 2) / 2
+
+
+def open_local(opener, req, timeout):
+    """Open a loopback request; an HTTP error is closed here and reported as ValueError."""
+    import urllib.error
+    try:
+        return opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        e.close()
+        raise ValueError(f"local server answered HTTP {e.code}") from None
 
 
 def embed_texts(texts, timeout=30):
@@ -1507,7 +1534,7 @@ def embed_texts(texts, timeout=30):
         def redirect_request(self, *args, **kwargs):
             return None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    with opener.open(req, timeout=timeout) as response:
+    with open_local(opener, req, timeout) as response:
         body = response.read(262145)
     if len(body) > 262144:
         raise ValueError("oversized embedding response")
@@ -1614,6 +1641,7 @@ def query_views(query):
 def rank(con, query, strict=True):
     rank.dense = False  # set only when the scores returned are cosines
     rank.loose = []     # strict calls: the nearest posts without vetoes, for the reranker
+    rank.fallback = False  # the embedding request was made and failed
     start = time.monotonic()
     terms = query_terms(query)
     if not terms or set(terms) <= {"ai", "agent", "code", "coding", "tool", "model", "software", "system", "data"}:
@@ -1682,7 +1710,11 @@ def rank(con, query, strict=True):
         # Model loading, queueing and failures fall back to lexical retrieval.
         # math.dist consumes tuples directly; an array would be unpacked into
         # another 1,024 Python floats for every indexed view.
-        views = [tuple(v) for v in query_future.result()]
+        try:
+            views = [tuple(v) for v in query_future.result()]
+        except Exception:
+            rank.fallback = True
+            raise
         intents = [intent_score(v) for v in views]
         # A sentence view counts only when it reads as a request about a subject.
         keep = [i for i, p in enumerate(intents) if i == 0 or (p is not None and p >= .5)]
@@ -1849,9 +1881,10 @@ def hook_confident(con, terms, hit):
         shared = [_matcher(t) for t in terms if _matcher(t)(own)]
         if not shared:
             return False
-        bodies = [" ".join(plain(v) for v in r)
+        # Normalize each post once, not once per shared word.
+        bodies = [matcher_text(" ".join(plain(v) for v in r))
                   for r in con.execute("SELECT text, summary, tags, keywords FROM tweets")]
-        return sum(math.log(len(bodies) / max(1, sum(1 for b in bodies if m(b))))
+        return sum(math.log(len(bodies) / max(1, sum(1 for b in bodies if m.rx.search(b))))
                    for m in shared) >= HOOK_RARITY
     except (sqlite3.Error, ValueError, TypeError, KeyError, IndexError):
         return False
@@ -1893,7 +1926,7 @@ def rerank_scores(query, rows, timeout=1.5):
             return None
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-        with opener.open(req, timeout=timeout) as response:
+        with open_local(opener, req, timeout) as response:
             raw = response.read(65537)
         if len(raw) > 65536:
             return None
@@ -1938,7 +1971,7 @@ def hook_hits(con, prompt):
                 # let the agent, a far better judge than these gates, decide.
                 hook_hits.hints = [loose[i][2] for i in order]
     hook_hits.last = {"terms": len(terms), "passed": len(scored), "kept": len(keep), "rerank": reranked,
-                      "hints": len(hook_hits.hints),
+                      "hints": len(hook_hits.hints), "fallback": bool(getattr(rank, "fallback", False)),
                       "weights": [round(w, 1) for _, w, _ in scored[:maximum + 2]],
                       "relative_trimmed": len(scored) - len(qualified),
                       "cap_trimmed": max(0, len(qualified) - maximum)}
@@ -2011,6 +2044,7 @@ def cmd_hook(args):
             return
         hook_hits.last = {}
         hook_hits.hints = []
+        rank.fallback = False
         if not attach_intent(prompt):
             hits = hook_hits(None, prompt)
         else:
@@ -2163,6 +2197,10 @@ def cmd_hook_review(args):
             seen[i] = seen.get(i, 0) + 1
     print(f"prompts {len(rows)}, attached on {len(fired)} ({100 * len(fired) // len(rows)}%), "
           f"count distribution {dict(sorted(sizes.items()))}, trimmed by relative cut {cut}")
+    hinted = sum(1 for r in rows if r.get("hints"))
+    failed = sum(1 for r in rows if r.get("fallback"))
+    print(f"candidate lines on {hinted}; embedding failed on {failed}"
+          + (" -- check that Ollama answers (xb search should not print weak matches only)" if failed else ""))
     repeat = sorted(((n, i) for i, n in seen.items() if n >= 3), reverse=True)[:5]
     if repeat:
         con = db_ro()

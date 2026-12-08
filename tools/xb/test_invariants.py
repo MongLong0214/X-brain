@@ -400,7 +400,7 @@ class Proven(Fixture):
         rows = [json.loads(line) for line in xb.HOOK_LOG.read_text().splitlines()]
         self.assertEqual(len(rows), CASES)
         for row in rows:
-            self.assertEqual(set(row), {"at","terms","passed","kept","weights","ids","relative_trimmed","cap_trimmed","rerank","hints"})
+            self.assertEqual(set(row), {"at","terms","passed","kept","weights","ids","relative_trimmed","cap_trimmed","rerank","hints","fallback"})
             self.assertEqual(row['ids'], ['1'])
             self.assertEqual((row['terms'],row['passed'],row['kept']),(1,1,1))
             self.assertNotIn("blender", json.dumps(row))
@@ -651,6 +651,28 @@ class Violations(Fixture):
         with patch.object(xb, 'RERANK', 'http://127.0.0.1:1'):   # nothing listening: silent None
             self.assertIsNone(xb.rerank_scores('blender', [row], timeout=.2))
 
+    def test_V12g_busy_embedding_server_is_logged_and_silent(self):
+        import http.server, threading
+        class Busy(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get('Content-Length', 0)))
+                body = b'{"error":"server busy"}'
+                self.send_response(503); self.send_header('Content-Length', str(len(body))); self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *a): pass
+        srv = http.server.HTTPServer(('127.0.0.1', 0), Busy)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            self.row(summary='blender guide')
+            with self.assertRaises(ValueError):
+                with patch.object(xb, 'OLLAMA', f'http://127.0.0.1:{srv.server_port}'):
+                    xb.embed_texts(['x'], timeout=2)
+            env = dict(os.environ, XB_OLLAMA=f'http://127.0.0.1:{srv.server_port}')
+            p = self.cli('hook', stdin=b'{"prompt":"how do I render anatomy in blender"}', env=env)
+            self.assertEqual((p.returncode, p.stderr), (0, b''))
+        finally:
+            srv.shutdown()
+
     def test_V13_log_never_contains_prompt_for_any_row(self):
         self.row('blender')
         self.hook({'prompt':'blender'})
@@ -743,7 +765,8 @@ class Violations(Fixture):
         blocked = False
         try:
             try:
-                p.communicate(b'{"prompt":"blender"}',timeout=.5)
+                # Generous: a blocked writer never returns; a loaded machine can take seconds to start Python.
+                p.communicate(b'{"prompt":"blender"}',timeout=5)
             except subprocess.TimeoutExpired:
                 blocked = True
                 # Adding a FIFO reader releases the same process, proving the dependency.

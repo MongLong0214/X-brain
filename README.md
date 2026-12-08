@@ -169,7 +169,7 @@ The hook prefers attaching nothing to attaching something wrong.
 
 7. **Candidate lines (with the reranker).** When nothing is attached, but the reranker's best score among the three nearest posts is at least -6, the hook lists those posts in one line each: date, author, a one-line summary and the URL. The lines are labelled as automatic candidates the agent should use only if they bear on the request, and otherwise not mention. Judging relevance moves from these gates to the agent, which reads the whole request. `XB_HOOK_HINTS=0` turns this off.
 
-   On a 200-prompt set labelled blind (100 subject requests, 100 work prompts), the right post reached the agent for 89 of 100 requests, up from 78; candidate lines appeared on 16 of the 100 work prompts. In 180 real agent sessions (30 subject requests, 30 work prompts and 30 of the owner's real work prompts, each with and without candidate lines; that run used an earlier version without the -6 floor, which showed lines more often), the agent used the right post in 29 of 30 requests instead of 25, at 30% lower cost, because it searched less. On the 60 work prompts it used no bookmark either way.
+   On a 200-prompt set labelled blind (100 subject requests, 100 work prompts), the right post reached the agent for 89 of 100 requests, up from 78. On a second blind set of 240 prompts, scored once after the lexical-filter fixes, it reached the agent for 110 of 120 requests, with one wrong post attached in full to 120 work prompts; candidate lines appeared on 16 of the 100 work prompts. In 180 real agent sessions (30 subject requests, 30 work prompts and 30 of the owner's real work prompts, each with and without candidate lines; that run used an earlier version without the -6 floor, which showed lines more often), the agent used the right post in 29 of 30 requests instead of 25, at 30% lower cost, because it searched less. On the 60 work prompts it used no bookmark either way.
 
 **Search is separate from the hook.** `xb search` and `xb_search` rank by similarity without the hook's vetoes and return the nearest posts (floor 0.50), because the reader asked and can judge. A result under the hook's floor is prefixed `(약한 일치)`: nearest post, usually unrelated.
 
@@ -229,7 +229,7 @@ xb export | xb check | xb stats
 xb search "<query>" [-n 8]    # offline search: a line per hit, then its original text and links
 xb hook                       # UserPromptSubmit hook (JSON on stdin)
 xb mcp                        # stdio MCP server exposing xb_search
-xb hook-review [-n 500]       # what the hook attached in real use
+xb hook-review [-n 500]       # what the hook attached in real use, and how often embedding failed
 xb tags [--merge OLD NEW]     # category/tag counts, or fold a duplicate tag
 xb import <capture.json>      # one-time seed import
 ```
