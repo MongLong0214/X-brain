@@ -613,7 +613,8 @@ class Violations(Fixture):
             # intent, reranker scores -> attached post, candidate lines
             for intent, score, attached, hinted in ((.9, [0.5], True, False), (.9, [-3.0], False, True),
                                                     (.9, [-7.0], False, False), (.9, None, False, False),
-                                                    (.3, [9.0], False, True), (None, [9.0], False, True)):
+                                                    (.3, [9.0], False, True), (.1, [9.0], False, False),
+                                                    (None, [9.0], False, True)):
                 calls.clear()
                 hits = xb.hook_hits(self.con, 'blender tools for anatomy video')
                 self.assertEqual(bool(hits), attached, (intent, score))
