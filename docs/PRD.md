@@ -2,7 +2,7 @@
 
 ## Goal
 
-A Node command-line toolkit that incrementally collects saved items on a schedule, classifies them with a local model, maintains a local note vault and provides local search and agent-lookup integration.
+A Python command-line toolkit (in `tools/xb`) that incrementally collects saved items on a schedule, classifies them with a local model, maintains a local note vault and provides local search and agent-lookup integration.
 
 Requirements:
 - Collection is incremental and scheduled twice daily, retrieving only newly appeared entries.

@@ -24,7 +24,8 @@ class SearchTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         for name, value in {"DATA": self.root, "DB": self.root / "xb.sqlite",
-                            "VAULT": self.root / "vault", "HOOK_LOG": self.root / "hook_log.jsonl"}.items():
+                            "VAULT": self.root / "vault", "HOOK_LOG": self.root / "hook_log.jsonl",
+                            "HOOK_RARITY": 0.0}.items():
             p = patch.object(xb, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -49,7 +50,7 @@ class SearchTests(unittest.TestCase):
 
     def run_cli(self, *args, stdin="", env=None):
         clean = {k: v for k, v in os.environ.items() if not k.startswith("XB_")}
-        clean.update(XB_DATA=str(self.root), XB_VAULT=str(self.root / "vault"),
+        clean.update(XB_DATA=str(self.root), XB_VAULT=str(self.root / "vault"), XB_HOOK_RARITY="0",
                      XB_HOOK_LOG=str(self.root / "hook_log.jsonl"),
                      PYTHONDONTWRITEBYTECODE="1")
         clean.update(env or {})
