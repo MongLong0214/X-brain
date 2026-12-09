@@ -82,6 +82,17 @@ class HardeningTests(Fixture):
         self.assertFalse((xb.DATA / "fetch.incomplete").exists())
         self.assertEqual(self.con.execute("SELECT count(*) FROM tweets").fetchone()[0], 2)
 
+    def test_failed_first_request_does_not_force_a_full_walk(self):
+        def api(bearer, path, params):
+            if path == "/users/me":
+                return {"data": {"id": "9"}}
+            sys.exit("402 credits depleted")
+        with patch.object(xb, "refresh_token", return_value="t"), patch("builtins.print"):
+            with patch.object(xb, "api_get", api):
+                with self.assertRaises(SystemExit):
+                    xb.cmd_fetch(argparse.Namespace(full=False))
+        self.assertFalse((xb.DATA / "fetch.incomplete").exists())
+
     def test_daily_fetch_reads_small_pages_and_stops_at_a_known_post(self):
         self.row("2", text="already stored")
         pages = {None: {"data": [{"id": "3", "text": "new"}, {"id": "2", "text": "old"}], "meta": {"next_token": "p2"}},
@@ -97,7 +108,7 @@ class HardeningTests(Fixture):
         with patch.object(xb, "refresh_token", return_value="t"), patch("builtins.print"), \
              patch.object(xb, "api_get", api):
             xb.cmd_fetch(argparse.Namespace(full=False))
-        self.assertEqual(seen, [(None, 20)])  # X bills per post read: no second page
+        self.assertEqual(seen, [(None, 5)])  # X bills per post read: no second page
         seen.clear()
         with patch.object(xb, "refresh_token", return_value="t"), patch("builtins.print"), \
              patch.object(xb, "api_get", api):

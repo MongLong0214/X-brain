@@ -255,11 +255,13 @@ def cmd_fetch(args):
     # the next run walk everything once.
     marker = DATA / "fetch.incomplete"
     full = args.full or marker.exists()
-    marker.touch()
+    # Set the marker only once a page is stored and more remain. A run that fails on its
+    # first request stored nothing, and marking it would turn the next run into a full,
+    # paid walk of every bookmark (12-09: one 402 cost a 398-read walk).
     me = api_get(bearer, "/users/me", {})["data"]["id"]
     # X bills per post read. A daily run sees a handful of new bookmarks, so read small
     # pages and stop at the first post already stored; a full walk uses big pages.
-    params = {"max_results": 100 if full else 20, "expansions": "author_id,attachments.media_keys",
+    params = {"max_results": 100 if full else 5, "expansions": "author_id,attachments.media_keys",
               "tweet.fields": TWEET_FIELDS, "user.fields": USER_FIELDS, "media.fields": MEDIA_FIELDS}
     fetched = new = 0
     pages = 0
@@ -274,6 +276,7 @@ def cmd_fetch(args):
         # Bookmarks come newest-saved first: once a page holds a post we already have, we have caught up.
         if not got or not token_next or (page_new < len(got) and not full):
             break
+        marker.touch()
         params["pagination_token"] = token_next
     con.execute("INSERT INTO runs VALUES (?,?,?,?)",
                 (dt.datetime.now().isoformat(timespec="seconds"), fetched, new, f"pages={pages}"))
