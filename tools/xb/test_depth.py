@@ -263,12 +263,16 @@ class ReadingTests(DepthFixture):
         def scores(query, rows, timeout=1.5, passages=()):
             return [5.0 if "handover" in p else -5.0 for p in passages]
         with patch.object(xb, "embed_texts", lambda t, timeout=30: [vector(1.0) for _ in t]), \
-                patch.object(xb, "rerank_scores", scores), patch.object(xb, "PASSAGE_MARGIN", -.01), \
-                patch.object(xb, "SEARCH_FLOOR", 0):
+                patch.object(xb, "rerank_scores", scores), patch.object(xb, "PASSAGE_MARGIN", -.01):
             self.assertEqual(xb.find(self.con, "carry on with a short note")[0][1]["id"], "3")
-            first, *rest = [line for line in xb.search_text("carry on with a short note").splitlines() if "@" in line]
+            # Its similarity is under the floor, as wording in another language can be; the reranker vouches for it.
+            line, = [line for line in xb.search_text("carry on with a short note").splitlines() if "@" in line]
+            self.assertIn("example.invalid/3", line)
+            self.assertNotIn("약한 일치", line)
+            with patch.object(xb, "SEARCH_FLOOR", 0), patch.object(xb, "SEARCH_RELATIVE", 0):
+                first, *rest = [line for line in xb.search_text("carry on with a short note").splitlines() if "@" in line]
             self.assertNotIn("약한 일치", first)
-            self.assertTrue(all("약한 일치" in line for line in rest))
+            self.assertEqual(["약한 일치" in line for line in rest], [True, True])
 
     def test_passages_are_rebuilt_only_when_the_content_changes(self):
         self.row("1", tags=["backend"], summary="backend patterns", text="x " * 1500)
