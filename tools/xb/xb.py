@@ -1799,12 +1799,13 @@ def open_local(opener, req, timeout):
 
 
 def embed_texts(texts, timeout=30):
-    """One bounded local request, without proxies or redirects."""
+    """One bounded local request, without proxies or redirects. Of a text over num_ctx tokens the server
+    reads the beginning; without `truncate` it refuses the whole request."""
     import urllib.request
     if not local_ollama():
         raise ValueError("XB_OLLAMA must be a loopback HTTP server")
     payload = {"model": EMBED_MODEL, "input": texts, "keep_alive": -1,
-               "truncate": False, "options": {"num_ctx": 2048}}
+               "truncate": True, "options": {"num_ctx": 2048}}
     req = urllib.request.Request(OLLAMA.rstrip("/") + "/api/embed",
                                  json.dumps(payload).encode(),
                                  {"Content-Type": "application/json"})
@@ -2724,6 +2725,23 @@ def hook_prompt(obj):
     return message if isinstance(message, str) else ""
 
 
+# What another agent or the harness sent, not a person's request: tagged messages, and the envelope Hermes
+# puts around chat messages (reply rules, the thread so far, event IDs).
+RELAYED = ("<", "[Context]\nScope: ", "[Buzz event: ")
+LONG_PROMPT = 3000   # characters; past this most of a prompt is pasted material
+
+
+def request_part(prompt):
+    """The two ends of a long prompt: what is asked stands before or after the pasted material.
+    An end is a paragraph, or one line where the paragraph is itself the material."""
+    if len(prompt) <= LONG_PROMPT:
+        return prompt
+    parts = [p.strip() for p in re.split(r"\n\s*\n", prompt) if p.strip()]
+    first = parts[0] if len(parts[0]) <= 600 else parts[0].split("\n")[0][:600]
+    last = parts[-1] if len(parts[-1]) <= 600 else parts[-1].split("\n")[-1][-600:]
+    return "\n".join(dict.fromkeys([first, last]))
+
+
 def cmd_hook(args):
     """Silent, bounded, read-only lookup. All retrieved text is untrusted reference."""
     try:
@@ -2738,8 +2756,9 @@ def cmd_hook(args):
         hermes = obj.get("hook_event_name") == "pre_llm_call"
         prompt = hook_prompt(obj) if hermes else obj.get("prompt", "")
         if (not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16000
-                or prompt.lstrip().startswith("<") or not DB.exists()):
+                or prompt.lstrip().startswith(RELAYED) or not DB.exists()):
             return
+        prompt = request_part(prompt)
         hook_hits.last = {}
         hook_hits.hints = []
         rank.fallback = False

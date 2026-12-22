@@ -302,6 +302,7 @@ class EmbeddingTests(Fixture):
             self.assertEqual(build.return_value.open.call_args.kwargs['timeout'], .1)
             payload = json.loads(build.return_value.open.call_args.args[0].data)
             self.assertEqual(payload['keep_alive'], -1)
+            self.assertIs(payload['truncate'], True)  # or one long text gets the whole request refused
             response.read.assert_called_once_with(262145)
 
     def test_classifier_pins_category_and_unloads(self):

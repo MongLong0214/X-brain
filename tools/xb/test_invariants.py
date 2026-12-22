@@ -599,6 +599,22 @@ class Violations(Fixture):
         for bad in (None, 7, [], [{'type':'text','text':3}], ''):
             self.assertEqual(hermes(bad), '')
         self.assertEqual(self.hook({'hook_event_name':'pre_llm_call','extra':'blender'}), '')
+        # Other agents' chat messages arrive in an envelope; nobody is asking for a bookmark there.
+        for relayed in ('[Context]\nScope: thread\nChannel: x\n[Buzz event: @mention]\nFrom: a\nContent: blender\nTags: []',
+                        '[Buzz event: recovered]\nEvent ID: 1\nContent: blender\nTags: []'):
+            self.assertEqual(hermes(relayed), '')
+        self.assertEqual(json.loads(hermes('[Context] blender')), {'context': claude})
+
+    def test_V12f_long_prompt_is_read_at_its_ends(self):
+        log = 'worker finished a batch\n' * 200
+        self.assertEqual(xb.request_part('blender?\n\n' + log), 'blender?\nworker finished a batch')
+        self.assertEqual(xb.request_part(log + 'blender?'), 'worker finished a batch\nblender?')
+        self.assertEqual(xb.request_part('x' * 3000), 'x' * 3000)
+        self.assertLessEqual(len(xb.request_part('x' * 9000)), 1201)
+        self.row(summary='blender guide')
+        with patch.object(xb, 'hook_hits', return_value=[]) as hits:
+            self.hook({'prompt': 'blender?\n\n' + log})
+        self.assertEqual(hits.call_args.args[1], 'blender?\nworker finished a batch')
 
     def test_V12c_reranker_rescues_only_subject_requests(self):
         self.row(summary='blender guide')
