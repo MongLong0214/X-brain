@@ -214,7 +214,7 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(output["hookEventName"], "UserPromptSubmit")
         self.assertIn(cli.stdout.strip(), output["additionalContext"])
         log = json.loads(xb.HOOK_LOG.read_text())
-        self.assertEqual(set(log), {"at", "terms", "passed", "kept", "weights", "ids", "relative_trimmed", "cap_trimmed", "rerank", "hints", "fallback"})
+        self.assertEqual(set(log), {"at","s","ms","terms","passed","kept","weights","ids","hint_ids","recall","relative_trimmed","cap_trimmed","rerank","hints","fallback"})
         self.assertEqual(log["ids"], [xb.log_id("topic")])
         self.assertNotIn("Blender", json.dumps(log))
         self.assertEqual(xb.DB.read_bytes(), before)

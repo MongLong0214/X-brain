@@ -106,6 +106,38 @@ class CollectionTests(Fixture):
         self.run_fetch(x)
         self.assertEqual(self.stored(), {str(i) for i in range(1, 51)})
 
+    def test_a_killed_first_run_loses_nothing(self):
+        x = FakeX([str(i) for i in range(100, 0, -1)])
+
+        class Killed(BaseException):
+            pass
+        real, calls = x.http, []
+
+        def http(*a, **k):
+            calls.append(1)
+            if len(calls) == 4:  # own id, then two pages, then the power goes
+                raise Killed
+            return real(*a, **k)
+        # Neither `finally` nor any handler runs when a process is killed.
+        source = xb.cmd_fetch.__wrapped__
+        with patch.object(xb, "http", http), patch.object(xb, "write_whole", self.first_write_only()), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(Killed):
+            source(self.con, argparse.Namespace(full=False))
+        self.assertEqual(len(self.stored()), 20)
+        self.run_fetch(x)
+        self.assertEqual(len(self.stored()), 100)
+
+    def first_write_only(self):
+        """The state as a kill would leave it: what was written before the first page was stored."""
+        real, done = xb.write_whole, []
+
+        def write(path, text):
+            if path.name != "fetch_state.json" or not done:
+                real(path, text)
+            if path.name == "fetch_state.json":
+                done.append(1)
+        return write
+
     def test_an_expired_position_falls_back_to_walking_down(self):
         self.store([str(i) for i in range(100, 60, -1)], 1)
         everything = [str(i) for i in range(160, 60, -1)]
@@ -125,6 +157,19 @@ class CollectionTests(Fixture):
         (xb.DATA / "fetch_state.json").write_text(json.dumps({"complete_until": "2026-11-02T00:00:00+00:00"}))
         self.run_fetch(FakeX([str(i) for i in range(131, 30, -1)]))
         self.assertEqual(self.stored(), {str(i) for i in range(31, 132)})
+
+    def test_a_page_of_deleted_posts_is_not_the_end(self):
+        x = FakeX([str(i) for i in range(30, 0, -1)])
+        real = x.http
+
+        def http(method, url, headers=None, data=None):
+            status, h, body = real(method, url, headers, data)
+            if "pagination_token=10" in url:
+                body = {"meta": body["meta"]}
+            return status, h, body
+        x.http = http
+        self.run_fetch(x)
+        self.assertEqual(self.stored(), {str(i) for i in (*range(1, 11), *range(21, 31))})
 
     def test_an_old_post_saved_again_does_not_end_the_walk(self):
         self.store([str(i) for i in range(50, 0, -1)], 1)
@@ -199,6 +244,20 @@ class CollectionTests(Fixture):
         self.addCleanup(copy.close)
         self.assertEqual(copy.execute("SELECT text FROM tweets").fetchone()[0], "keep me")
 
+    def test_a_shrunken_database_never_replaces_good_backups(self):
+        for i in range(20):
+            self.row(str(i), text="post")
+        with contextlib.redirect_stdout(io.StringIO()):
+            xb.cmd_backup(None)
+            (xb.DATA / "backups").joinpath(f"xb-{dt.date.today()}.sqlite").rename(xb.DATA / "backups" / "xb-2026-01-01.sqlite")
+            self.con.execute("DELETE FROM tweets WHERE id<>'1'")
+            self.con.commit()
+            for _ in range(3):
+                with self.assertRaises(OSError):
+                    xb.cmd_backup(None)
+        kept = list((xb.DATA / "backups").glob("xb-*.sqlite"))
+        self.assertEqual([xb.count_posts(p) for p in kept], [20])
+
     def test_search_says_when_collection_has_stopped(self):
         self.row("1", tags=["blender"], summary="blender rendering", text="blender rendering tips")
         at = dt.datetime.now() - dt.timedelta(days=3, hours=1)
@@ -221,6 +280,11 @@ class CollectionTests(Fixture):
                                   capture_output=True, env={**env, "XB_CONFIG": str(config), **extra})
         self.assertEqual(run().stdout.split(), [str(self.root / "from-file"), str(Path.home() / "v"), "False"])
         self.assertIn("/elsewhere", run(XB_DATA="/elsewhere").stdout)
+        config.write_text(json.dumps({"XB_SCHEDULED_ONLY": True, "XB_ENRICH": False}))
+        switches = subprocess.run([sys.executable, "-B", "-c", "import xb, os; print(os.environ['XB_SCHEDULED_ONLY'],"
+                                   " os.environ['XB_ENRICH'])"], cwd=Path(xb.__file__).parent, text=True,
+                                  capture_output=True, env={**env, "XB_CONFIG": str(config)})
+        self.assertEqual(switches.stdout.split(), ["1", "0"])
         config.write_text("{broken")
         broken = run()
         self.assertNotEqual(broken.returncode, 0)  # never fall back to an empty default database

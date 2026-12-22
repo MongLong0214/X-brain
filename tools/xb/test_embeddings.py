@@ -311,7 +311,7 @@ class EmbeddingTests(Fixture):
             xb.ollama('synthetic')
             payload = json.loads(build.return_value.open.call_args.args[0].data)
             self.assertEqual(payload['format']['properties']['category']['enum'], xb.CATEGORIES)
-            self.assertEqual(payload['keep_alive'], 0)
+            self.assertEqual(payload['keep_alive'], '30s')
 
     def test_only_complete_known_korean_compounds_are_split(self):
         self.assertEqual(xb.query_terms('형식검증이'), ['formal', 'verification'])

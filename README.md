@@ -1,14 +1,17 @@
 # X-brain
 
-X-brain turns your saved X (Twitter) bookmarks into a private, local knowledge base. Your coding agents then read the relevant posts automatically, before they read your prompt.
+X-brain turns your saved X (Twitter) bookmarks into a private, local knowledge base that your coding agents can read.
 
-- **Collect** new bookmarks incrementally, twice a day.
+Most bookmarks are one line above the thing worth saving: a linked page, a quoted post, a diagram with the text inside the picture. X-brain reads those too, so "how does a bloom filter work" finds the post whose image explains it.
+
+- **Collect** new bookmarks on a schedule, within a spend cap you set. A run cut short continues where it stopped.
+- **Read** what each post points to: linked pages, quoted posts, X articles and the text inside images.
 - **Classify** each one with a model that runs on your own machine.
-- **Keep** an Obsidian-style vault up to date.
-- **Search** the collection offline from the terminal.
-- **Inject** only the posts that actually match into Claude Code (through a prompt hook) and into any MCP client (through `xb_search`). If nothing matches, nothing is added.
+- **Search** it all offline, open one post in full, or list every post that matches a filter.
+- **Offer** a matching post to Claude Code, Codex or Hermes when a prompt calls for it, once per session. Otherwise stay silent.
+- **Keep** an Obsidian vault up to date.
 
-Search, classification and storage all run locally, and nothing here is ever committed. One thing does leave the machine by design: when the hook attaches a post, or an agent calls `xb_search`, that post's text becomes part of the agent's context and goes to whichever model provider the agent uses. Credentials, the database and the vault do not.
+Search, classification, image reading and storage all run locally, and none of your data is ever committed. Two things leave the machine by design. Reading a linked page requests that public address, without cookies or credentials. And when the hook shows a post, or an agent asks for one, that text becomes part of the prompt and goes to whichever model provider your agent uses.
 
 ---
 
@@ -31,24 +34,26 @@ Search, classification and storage all run locally, and nothing here is ever com
 ## How it works
 
 ```
-X bookmarks API ──fetch (new only)──▶ SQLite (local)
-                                         │
-                       classify (local Ollama LLM: summary, category, tags)
-                       embed    (local BGE-M3 vectors)
-                                         │
-                ┌────────────────────────┼────────────────────────┐
-                ▼                        ▼                        ▼
-         Obsidian vault           xb search (CLI)       xb hook / xb mcp
-        (notes, MOCs, views)       offline lookup      agent context injection
+X bookmarks API ──fetch──▶ SQLite (local) ◀──enrich── linked pages, quoted posts, text in images
+                               │
+             classify (local LLM: summary, category, tags)
+             embed    (local BGE-M3 vectors, per post and per passage)
+                               │
+          ┌────────────────────┼─────────────────────┐
+          ▼                    ▼                     ▼
+   Obsidian vault     xb search · show · list    xb hook · xb mcp
 ```
 
 | Stage | What happens | Where it runs |
 |---|---|---|
-| Fetch | OAuth2 call to the X bookmarks endpoint; stops at the first page with nothing new | Network (X API only) |
-| Classify | Summary, one category and specific tags per post; image-only posts skip the model | Local Ollama |
-| Embed | BGE-M3 vector over each post's summary, tags, keywords and a short excerpt | Local Ollama |
+| Fetch | Walks bookmarks newest first until it reaches posts an earlier *completed* run covered. If the spend cap or the network stops it, the next run picks up from there | X API |
+| Enrich | Linked pages (a repository's README for GitHub), quoted posts and author names (X's public embed endpoint, free), X articles, and text in images through the macOS Vision framework | Public web, then local |
+| Classify | Summary, one category and specific tags per post. A post with little text of its own is judged by what it points to | Local Ollama |
+| Embed | Two BGE-M3 vectors per post, plus one per passage of long text and linked content | Local Ollama |
 | Export | One note per post, one map of contents per category, a dashboard. Your own notes below `## 메모` survive re-export | Local files |
-| Lookup | Lexical and vector retrieval, then a strict attach gate | Local |
+| Backup | A checked copy of the database per day, five kept. X only returns recent bookmarks, so older ones exist nowhere else | Local files |
+
+Every step runs even when an earlier one fails, and `xb daily` still exits non-zero so the scheduler notices. If nothing has been collected for two days, search results say so.
 
 The code is in [`tools/xb/`](tools/xb/). It uses only the Python 3 standard library, plus HTTP to a local Ollama.
 
@@ -61,6 +66,7 @@ Requirements:
 - Python 3.9 or later (standard library only)
 - [Ollama](https://ollama.com) with `qwen3:8b` for classification and `bge-m3` for embeddings
 - an X developer app with OAuth2 user tokens
+- optional: the Swift compiler (`xcode-select --install`), to read text in images
 
 ```sh
 # 1. Put the CLI on your PATH
@@ -72,7 +78,7 @@ ollama pull bge-m3
 
 # 3. Store X credentials in the macOS Keychain (see "X credentials" below)
 
-# 4. First run: fetch → classify → embed → export → check
+# 4. First run: fetch → enrich → classify → embed → export → check → backup
 xb daily
 
 # 5. Try a search
@@ -93,7 +99,7 @@ From then on every `xb fetch` exchanges the refresh token, and writes the new on
 
 ### Schedule
 
-Run `tools/xb/xb-daily.sh` every 12 hours from launchd or cron. This repository does not install a schedule. The script starts `ollama serve` only if Ollama isn't already running, and it only stops a server it started itself.
+Run `tools/xb/xb-daily.sh` once or twice a day from launchd or cron. This repository does not install a schedule. The script starts `ollama serve` only if Ollama isn't already running, and it only stops a server it started itself.
 
 ---
 
@@ -137,7 +143,13 @@ claude mcp add xb -- xb mcp        # Claude Code
 codex mcp add xb -- xb mcp         # Codex
 ```
 
-This exposes `xb_search(query, n)` over stdio. An agent calls it when it wants more than the hook attached.
+This exposes three read-only tools over stdio:
+
+| Tool | For |
+|---|---|
+| `xb_search(query, n)` | the posts nearest to a question, with the passage that matched |
+| `xb_get(id)` | one post in full: text, view and save counts, linked pages, quoted post, text in images |
+| `xb_list(match, tag, author, since, sort, n)` | every post that fits a filter, for questions about the collection as a whole |
 
 ---
 
@@ -152,7 +164,7 @@ The hook prefers attaching nothing to attaching something wrong.
 3. **Gate** each candidate. A post is attached only when the prompt names its subject and the post's own metadata or body backs that up. Operational chatter, short replies ("ok", "keep going") and same-word-different-intent prompts are filtered out. By default one reference is attached (`XB_HOOK_MAX` changes this).
 4. **Confidence.** The hook attaches unprompted, so it asks for more than a search does: the score must reach 0.79, or the words the prompt shares with the post must be rare across the database. One ordinary shared word ("CEO", "code") is not enough. The rarity bar (`XB_HOOK_RARITY`, default 9.0, a sum of ln(N/df) over shared words) suits a collection of a few hundred posts or more; a small collection may need a lower value. This trades recall for silence: on everyday work prompts the hook almost never speaks, and it misses some relevant posts. `xb search` and the `xb_search` MCP tool are not affected, so an agent can still look things up itself.
 5. **Intent (optional).** If `intent.json` exists in the data directory (`{"w": [1024 floats], "b": float}`, a linear model over the prompt embedding trained on your own prompts), a prompt that reads as a question about a subject gets a lower bar, down to the search floor; work chatter keeps the strict one. Without the file every prompt gets the strict bar. With the model present, a prompt with several sentences is also scored sentence by sentence (only sentences the model reads as a subject request count), so a format instruction tacked onto a request does not dilute the subject. Without the model only the whole prompt is scored. No model file or trainer ships with the repo.
-6. **Reranker (optional).** When steps 3 to 5 attach nothing and the prompt reads as a subject request (intent ≥ 0.55), the hook sends the three nearest posts to a local cross-encoder, which reads the prompt and each post together. The best post is attached if its relevance logit is at least -1. Without the intent model or a running reranker this step is skipped. Setup:
+6. **Reranker (optional).** When steps 3 to 5 attach nothing and the prompt reads as a subject request (intent ≥ 0.55), the hook sends the three nearest posts, or the passage of linked content that matched, to a local cross-encoder, which reads the prompt and each candidate together. The best post is attached if its relevance logit is at least -1. Without the intent model or a running reranker this step is skipped. Setup:
 
    ```sh
    brew install llama.cpp
@@ -167,11 +179,23 @@ The hook prefers attaching nothing to attaching something wrong.
 
    On a 240-prompt test set labelled blind (120 subject requests, 120 work prompts), the reranker raised correct attachments from 92 to 96 of 120, with one more attachment on the 120 work prompts (3 to 4). On 300 of the owner's real work prompts the number of attachments stayed at 3. p95 hook latency rose by about 0.1 s, because the reranker is called only when the earlier steps attach nothing to a subject request.
 
-7. **Candidate lines (with the reranker).** When nothing is attached, but the reranker's best score among the three nearest posts is at least -6, the hook lists those posts in one line each: date, author, a one-line summary and the URL. Prompts the intent model scores under 0.2 (replies such as "looks fine" or "how is it going?") get no lines. The lines are labelled as automatic candidates the agent should use only if they bear on the request, and otherwise not mention. Judging relevance moves from these gates to the agent, which reads the whole request. `XB_HOOK_HINTS=0` turns this off.
-
-   On a 200-prompt set labelled blind (100 subject requests, 100 work prompts), the right post reached the agent for 89 of 100 requests, up from 78. On a second blind set of 240 prompts, scored once after the lexical-filter fixes, it reached the agent for 110 of 120 requests, with one wrong post attached in full to 120 work prompts; candidate lines appeared on 16 of the 100 work prompts. In 180 real agent sessions (30 subject requests, 30 work prompts and 30 of the owner's real work prompts, each with and without candidate lines; that run used an earlier version without the -6 floor, which showed lines more often), the agent used the right post in 29 of 30 requests instead of 25, at 30% lower cost, because it searched less. On the 60 work prompts it used no bookmark either way.
+7. **Candidate lines (with the reranker).** When nothing is attached but the reranker's best score is at least -2.5, the hook lists the nearest posts in one line each and leaves the judgement to the agent. The bar comes from use: over 14 days the earlier one (-6) showed candidates 346 times and 8 were cited, 6 of them scoring -2.2 or better.
+8. **Asking for something saved.** "the thumbnail list I bookmarked", "…있었는데" and "읽었던 글" ask for the collection itself. For these the hook runs a full search, whatever the filters above say.
+9. **Once per session.** A post already shown in a session is not shown again. Session ids are stored hashed in the hook log.
 
 **Search is separate from the hook.** `xb search` and `xb_search` rank by similarity without the hook's vetoes and return the nearest posts (floor 0.50), because the reader asked and can judge. A result under the hook's floor is prefixed `(약한 일치)`: nearest post, usually unrelated.
+
+**How well it works.** Measured on test questions written without sight of the code:
+
+| | Before linked content was read | Now |
+|---|---|---|
+| Search, answer only in linked content (80 questions): right post in the top five | 52% | 91% |
+| Search, answer in the post itself (560 questions): right post in the top five | 96% | 96% |
+| Hook, answer only in linked content (80): right post shown | 42% | 64% |
+| Hook, answer in the post itself (560): right post shown | 90% | 87% |
+| Hook, prompts that need no bookmark (560): anything shown | 17% | 5% |
+
+The last two rows are one trade: a higher bar for showing candidates costs a few right ones and removes most of the wrong ones. What the hook leaves out, `xb search` still finds.
 
 The intent filter is a heuristic, not a classifier. Offline tests use synthetic fixtures, including prompts that must attach nothing. If Ollama, the `bge-m3` model or the index is unavailable, retrieval falls back to lexical only. Lookup never writes the index; `xb daily` embeds new and changed posts after classification.
 
@@ -183,11 +207,12 @@ The intent filter is a heuristic, not a classifier. Offline tests use synthetic 
 |---|---|
 | Bookmark data in git | `*.sqlite` and `*.jsonl` are git-ignored. Data lives in `$XB_DATA` and notes in `$XB_VAULT`, both outside the repository |
 | Credentials | Stored only in the macOS Keychain, read and written under one account. Every fetch rotates the X refresh token and writes it back immediately. X API requests refuse redirects, so the tokens never follow one to another origin |
+| Requests to saved links | Only http(s) on standard ports to public addresses. Loopback, private and link-local targets are refused, on redirects too. No cookies, no credentials, size and time limits. `XB_ENRICH=0` turns it off |
 | File access | A data directory, database or vault that `xb` creates is readable by you only. Note and category file names are built from safe characters only, temp files are unpredictable, and the lock file is never opened through a symlink |
 | What reaches the model provider | Only what the hook attaches or a search returns: one post's summary, text excerpt and links. See the note at the top |
 | Model traffic | Classification and embeddings go only to a loopback Ollama. A non-local `XB_OLLAMA`, a proxy or a redirect is refused |
 | Prompt injection from saved posts | Attached text is flattened and escaped, and framed as third-party reference, never as an instruction |
-| Prompt privacy | The hook log records match counts and post IDs, never prompt text. Log writes are non-blocking and stop at 5 MB |
+| Prompt privacy | The hook log records match counts, post IDs and a hash of the session id, never prompt text. Log writes are non-blocking; the daily run rotates the file |
 | Hook robustness | Malformed rows, classifier output or MCP input cannot crash the hook or suppress every result. Any failure exits silently |
 
 These properties are encoded as executable invariants in [`tools/xb/test_invariants.py`](tools/xb/test_invariants.py).
@@ -196,12 +221,20 @@ These properties are encoded as executable invariants in [`tools/xb/test_invaria
 
 ## Configuration
 
-Everything machine-specific is set through an environment variable.
+Settings are environment variables. Put them in `~/.config/xb/config.json` and every caller (hook, MCP server, scheduler, shell) sees the same ones; a variable set in the environment wins.
+
+```json
+{ "XB_DATA": "~/bookmarks", "XB_VAULT": "~/Documents/Vault/X Bookmarks", "XB_MONTH_CAP_USD": 5 }
+```
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `XB_DATA` | `~/.local/share/xb` | Database, raw pages, lock, logs |
 | `XB_VAULT` | `~/xb-vault` | Note vault |
+| `XB_CONFIG` | `~/.config/xb/config.json` | Settings file |
+| `XB_MONTH_CAP_USD`, `XB_DAY_CAP_USD` | `5`, `1` | Most the X API may cost. A bookmark read costs $0.001; a request that could pass a cap is not sent |
+| `XB_SCHEDULED_ONLY` | unset | `1` allows X API reads only when `XB_SCHEDULED=1` is set, as in a launchd job |
+| `XB_ENRICH` | `1` | `0` keeps `xb enrich` off the network |
 | `XB_HOOK_LOG` | `$XB_DATA/hook_log.jsonl` | Hook usage log (no prompt text) |
 | `XB_HOOK_MAX` | `1` | Most references the hook attaches |
 | `XB_HOOK_RARITY` | `9.0` | How rare the shared words must be when the score alone is not enough |
@@ -221,23 +254,26 @@ The vault layout and credential item names are in [`tools/xb/README.md`](tools/x
 ## Commands
 
 ```sh
-xb daily                      # fetch → classify → embed → export → check
+xb search "<query>" [-n 8]    # nearest posts, with their text and the passage that matched
+xb show <id or URL>           # one post in full, with everything it points to
+xb list [--match REGEX] [--tag T] [--author A] [--since YYYY-MM-DD]
+        [--sort saved|date|views|likes|bookmarks|reposts|replies] [-n 50] [--json]
+xb daily                      # fetch → enrich → classify → embed → export → check → backup
 xb fetch [--full]             # incremental by default
-xb classify [--all|--limit N]
-xb embed                      # index new or changed posts with BGE-M3
-xb export | xb check | xb stats
-xb search "<query>" [-n 8]    # offline search: a line per hit, then its original text and links
-xb hook                       # UserPromptSubmit hook (JSON on stdin)
-xb mcp                        # stdio MCP server exposing xb_search
-xb hook-review [-n 500]       # what the hook attached in real use, and how often embedding failed
-xb tags [--merge OLD NEW]     # category/tag counts, or fold a duplicate tag
+xb enrich | xb classify [--all|--limit N] | xb embed [--all]
+xb export | xb check | xb backup | xb stats
+xb hook                       # prompt hook (JSON on stdin)
+xb mcp                        # stdio MCP server
+xb hook-review [-n 500]       # what the hook showed in real use, how fast, and how often embedding failed
+xb tags [--normalize] [--merge OLD NEW]
 xb import <capture.json>      # one-time seed import
 ```
 
 Writers take `xb.lock`. A second fetch, classify or export started while one is running exits immediately.
 
 Limits worth knowing:
-- A fetch that dies midway leaves a marker, and the next fetch walks every page once instead of stopping at the first page with nothing new.
+- Text in images needs macOS with Swift. Handwriting is mostly unreadable to it, and such results are dropped rather than stored.
+- A linked page that needs a login, or builds itself with JavaScript, yields little more than its title and description.
 - Lookup reads at most 10,000 posts; `xb stats` warns when the collection is larger.
 - `xb export` never deletes a note and never overwrites a `Home.md` it did not write.
 - The X bookmarks endpoint returns only recent bookmarks, so older ones exist only in the local database.
