@@ -238,13 +238,13 @@ class EmbeddingTests(Fixture):
 
     def test_incremental_index_refreshes_changed_source(self):
         self.row(); args = argparse.Namespace(all=False, limit=0)
-        with patch.object(xb, 'embed_texts', return_value=[vector(), vector()]) as embed:
+        with patch.object(xb, 'embed_texts', side_effect=lambda t, timeout=30: [vector() for _ in t]) as embed:
             with contextlib.redirect_stdout(io.StringIO()):
                 xb.cmd_embed(args); xb.cmd_embed(args)
-                self.assertEqual(embed.call_count, 1)
+                self.assertEqual(embed.call_count, 2)  # the post's two views, and the whole of it
                 self.con.execute("UPDATE tweets SET text='new source evidence'"); self.con.commit()
                 xb.cmd_embed(args)
-                self.assertEqual(embed.call_count, 2)
+                self.assertEqual(embed.call_count, 4)
         self.assertEqual(self.semantic('blender'), ['1'])
 
     def test_cached_tokens_preserve_ranking_and_invalid_cache_falls_back(self):
