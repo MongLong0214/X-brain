@@ -299,7 +299,51 @@ class ReadingTests(DepthFixture):
                     patch.object(xb, "rerank_scores", scores), patch.object(xb, "intent_score", lambda v: score):
                 out = self.hook({"prompt": "how does the membership check with hashes work"})
             self.assertEqual(re.findall(r"invalid/(\d)", out), shown)
-            self.assertIn(("1", "Bloom filter: might be in the set"), read)
+            self.assertEqual(("1", "Bloom filter: might be in the set") in read, bool(shown))
+
+    def test_the_reranker_picks_which_post_the_hook_attaches(self):
+        for i in "12":
+            self.row(i, tags=["blender"], summary=f"blender rendering guide {i}")
+        gate, better = self.getrow("1"), self.getrow("2")
+
+        def fake_rank(con, prompt):
+            xb.rank.dense, xb.rank.intent = True, .9
+            return ["blender"], [(3, .9, gate)]
+        for logits, attached in (({"1": -2.0, "2": 4.0}, "2"), ({"1": 4.0, "2": 5.0}, "2"), ({"2": -3.0}, "2"), ({}, "1")):
+            def fake_find(con, query, read=None, timeout=5):
+                xb.find.dense, xb.find.logits = True, logits
+                return [(.7, better), (.7, gate)]
+            with patch.object(xb, "rank", fake_rank), patch.object(xb, "find", fake_find), \
+                    patch.object(xb, "hook_confident", lambda *a: True):
+                self.assertEqual([r["id"] for r in xb.hook_hits(self.con, "blender rendering guide")], [attached], logits)
+
+    def test_the_runner_up_is_named_beside_the_attached_post(self):
+        for i in "123":
+            self.row(i, tags=["blender"], summary=f"blender rendering guide {i}")
+        rows = [self.getrow(i) for i in "123"]
+
+        def fake_rank(con, prompt):
+            xb.rank.dense, xb.rank.intent = True, .9
+            return ["blender"], [(3, .9, rows[0])]
+
+        def fake_find(con, query, read=None, timeout=5):
+            xb.find.dense, xb.find.logits = True, {"1": 3.0, "2": 1.0, "3": -7.0}
+            return [(.7, r) for r in rows]
+        with patch.object(xb, "rank", fake_rank), patch.object(xb, "find", fake_find), \
+                patch.object(xb, "hook_confident", lambda *a: True):
+            out = json.loads(self.hook({"prompt": "blender rendering guide"}))["hookSpecificOutput"]["additionalContext"]
+        attached, beside = out.split("가까운 다른 글")
+        self.assertIn("example.invalid/1", attached)
+        self.assertNotIn("example.invalid/2", attached)
+        self.assertIn("example.invalid/2", beside)
+        self.assertNotIn("example.invalid/3", out)
+
+    def test_ways_of_asking_for_something_saved(self):
+        for prompt in ("그 관리 글 있잖아 기준만 뽑아줘", "소개글 뭐였더라", "예측력 재는 실험 사례 찾아줘", "대규모 이전이 가능해졌다던 얘기",
+                       "thumbnail threads I saved"):
+            self.assertTrue(xb.recall_request(prompt), prompt)
+        for prompt in ("테스트 돌려줘", "이 버그 찾아줘", "하던 거 계속해", "커밋해줘", "있던 코드 지워줘"):
+            self.assertFalse(xb.recall_request(prompt), prompt)
 
     def test_show_gives_the_whole_post_and_what_it_points_to(self):
         self.row("12345", text="start " + "middle " * 400 + "end", links='["https://a.example/p"]',
@@ -427,10 +471,14 @@ class SessionTests(DepthFixture):
             self.row(i, summary=f"guide {i}")
         rows = [self.getrow(i) for i in "123"]
 
-        def fake_rank(con, prompt, strict=True):
-            xb.rank.dense, xb.rank.intent, xb.rank.loose = True, .9, [(1, .6, r) for r in now]
+        def fake_rank(con, prompt):
+            xb.rank.dense, xb.rank.intent = True, .9
             return ["guide"], []
-        with patch.object(xb, "rank", fake_rank), patch.object(xb, "rerank_scores", lambda q, r, timeout=1.5, passages=(): [-2.0] * len(r)):
+
+        def fake_find(con, query, read=None, timeout=5):
+            xb.find.dense, xb.find.logits = True, {r["id"]: -2.0 for r in now}
+            return [(.6, r) for r in now]
+        with patch.object(xb, "rank", fake_rank), patch.object(xb, "find", fake_find):
             now = rows[:2]
             self.assertEqual(self.shown("which guide to use"), ["1", "2"])
             now = rows
@@ -442,12 +490,12 @@ class SessionTests(DepthFixture):
         calls = []
 
         def fake_rank(con, prompt):
-            xb.rank.dense, xb.rank.intent, xb.rank.loose = True, .1, []
+            xb.rank.dense, xb.rank.intent = True, .1
             return ["thumbnail"], []
 
-        def fake_find(con, prompt):
+        def fake_find(con, prompt, read=None, timeout=5):
             calls.append(prompt)
-            xb.find.dense = True
+            xb.find.dense, xb.find.logits = True, {}
             return [(.58, self.getrow("1")), (.51, self.getrow("1"))]
         with patch.object(xb, "rank", fake_rank), patch.object(xb, "find", fake_find):
             self.assertEqual(self.shown("썸네일 모음 저장해둔 거 있었는데"), ["1"])
