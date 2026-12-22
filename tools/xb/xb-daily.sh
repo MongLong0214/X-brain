@@ -14,7 +14,8 @@ if ! curl -s -m 3 --noproxy "*" "$OLLAMA_URL/api/version" >/dev/null; then
   started=$!
   for i in {1..30}; do curl -s -m 2 --noproxy "*" "$OLLAMA_URL/api/version" >/dev/null && break; sleep 1; done
 fi
-/usr/bin/env python3 "$XB" daily
+# A hung vault write (a cloud-synced folder after a reboot) must not hold the lock forever.
+/usr/bin/perl -e 'alarm 10800; exec @ARGV' /usr/bin/env python3 "$XB" daily
 rc=$?
 [ -n "$started" ] && kill "$started" 2>/dev/null
 exit $rc

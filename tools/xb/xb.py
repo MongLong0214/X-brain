@@ -25,6 +25,27 @@ from functools import lru_cache
 from pathlib import Path
 from array import array
 
+
+def _load_config():
+    """Machine settings from ~/.config/xb/config.json, so every caller (hook, MCP, launchd, shell)
+    sees the same ones without exporting anything. A real environment variable wins."""
+    path = Path(os.environ.get("XB_CONFIG", Path.home() / ".config/xb/config.json"))
+    try:
+        text = path.read_text()
+    except OSError:
+        return
+    if not text.strip():
+        return
+    try:
+        items = [(k, v) for k, v in json.loads(text).items() if k.startswith("XB_")]
+    except (ValueError, AttributeError):
+        # Falling back to the defaults would open an empty database somewhere else.
+        sys.exit(f"{path} is not a JSON object of XB_* settings")
+    for key, value in items:
+        os.environ.setdefault(key, os.path.expanduser(str(value)))
+
+
+_load_config()
 DATA = Path(os.environ.get("XB_DATA", Path.home() / ".local/share/xb"))
 VAULT = Path(os.environ.get("XB_VAULT", Path.home() / "xb-vault"))
 DB = DATA / "xb.sqlite"
@@ -36,8 +57,7 @@ KC_ACCOUNT = os.environ.get("XB_KC_ACCOUNT") or os.environ.get("USER", "xb")
 KC_PREFIX = os.environ.get("XB_KC_PREFIX", "xb.x.")
 API = "https://api.x.com/2"
 
-TWEET_FIELDS = "created_at,author_id,entities,note_tweet,public_metrics,attachments,lang,conversation_id"
-USER_FIELDS = "username,name"
+TWEET_FIELDS = "created_at,author_id,entities,note_tweet,article,public_metrics,attachments,lang,conversation_id"
 MEDIA_FIELDS = "type,url,preview_image_url,variants"
 
 
@@ -113,11 +133,55 @@ def refresh_token():
     return body["access_token"]
 
 
+# X bills per resource returned (docs.x.com/x-api/getting-started/pricing): own bookmarks $0.001
+# each, user objects $0.010. Expanding author_id returns a user per post, which made one stored
+# bookmark cost eleven times its own price; names come from the public oEmbed endpoint instead.
+PRICE_BOOKMARK, PRICE_USER = .001, .010
+MONTH_CAP = float(os.environ.get("XB_MONTH_CAP_USD", "5"))
+DAY_CAP = float(os.environ.get("XB_DAY_CAP_USD", "1"))
+
+
+class ApiError(SystemExit):
+    """An X API failure; exits with its message unless a caller handles it."""
+    status = None
+
+
+class BudgetReached(ApiError):
+    pass
+
+
+def _spend(add=0.0):
+    """(month total, day total) in dollars from the local ledger, after adding `add` to today."""
+    path = DATA / "x_spend.json"
+    try:
+        ledger = json.loads(path.read_text())
+    except (OSError, ValueError):
+        ledger = {}
+    today = dt.date.today()
+    month = ledger.setdefault(today.strftime("%Y-%m"), {})
+    day = month.setdefault(today.isoformat(), {})
+    if add:
+        month["total"] = round(month.get("total", 0.0) + add, 4)
+        day["bookmarks"] = round(day.get("bookmarks", 0.0) + add, 4)
+        path.write_text(json.dumps(ledger, indent=1))
+    return month.get("total", 0.0), sum(v for v in day.values() if isinstance(v, (int, float)))
+
+
 def api_get(bearer, path, params):
+    if os.environ.get("XB_SCHEDULED_ONLY") == "1" and os.environ.get("XB_SCHEDULED") != "1":
+        raise ApiError("X API reads cost money; XB_SCHEDULED_ONLY allows them from the scheduled job only")
+    price = PRICE_BOOKMARK if path.endswith("/bookmarks") else PRICE_USER
+    worst = price * int(params.get("max_results", 1))
+    month, day = _spend()
+    if month + worst > MONTH_CAP or day + worst > DAY_CAP:
+        raise BudgetReached(f"X spend cap reached (month ${month:.3f} of ${MONTH_CAP:.2f}, "
+                            f"today ${day:.3f} of ${DAY_CAP:.2f})")
     url = f"{API}{path}?{urllib.parse.urlencode(params)}"
     for attempt in range(5):
         status, headers, body = http("GET", url, {"Authorization": f"Bearer {bearer}"})
         if status == 200:
+            data = body.get("data")
+            _spend(price * (len(data) if isinstance(data, list) else 1 if data else 0))
             return body
         if status == 429:
             reset = int(headers.get("x-rate-limit-reset") or headers.get("X-Rate-Limit-Reset") or time.time() + 60)
@@ -128,8 +192,10 @@ def api_get(bearer, path, params):
         if status >= 500:
             time.sleep(5 * (attempt + 1))
             continue
-        sys.exit(f"GET {path} failed {status}: {json.dumps(body)[:300]}")
-    sys.exit(f"GET {path} gave up after retries")
+        error = ApiError(f"GET {path} failed {status}: {json.dumps(body)[:300]}")
+        error.status = status
+        raise error
+    raise ApiError(f"GET {path} gave up after retries")
 
 
 # ---------- storage ----------
@@ -220,19 +286,27 @@ def upsert_page(con, page):
         links = [x.get("expanded_url") for x in (t.get("entities") or {}).get("urls", [])
                  if x.get("expanded_url") and urllib.parse.urlsplit(x["expanded_url"]).hostname
                  not in {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "t.co"}]
-        uname = u.get("username", "i")
+        # A page without user objects still names the author when an earlier post did. "i" is X's own
+        # placeholder: x.com/i/status/<id> opens the post, and `xb enrich` fills in the real name.
+        uname, name = u.get("username"), u.get("name")
+        if not uname:
+            known = con.execute("SELECT username, name FROM tweets WHERE author_id=? AND username<>'i' "
+                                "ORDER BY first_seen DESC LIMIT 1", (t.get("author_id"),)).fetchone()
+            uname, name = (known["username"], known["name"]) if known else ("i", None)
         exists = con.execute("SELECT 1 FROM tweets WHERE id=?", (t["id"],)).fetchone()
         con.execute("""
           INSERT INTO tweets (id, author_id, username, name, created_at, text, url, media, links, raw, first_seen)
           VALUES (?,?,?,?,?,?,?,?,?,?,?)
-          ON CONFLICT(id) DO UPDATE SET username=excluded.username, name=excluded.name,
-            url=excluded.url,
+          ON CONFLICT(id) DO UPDATE SET
+            username=CASE WHEN excluded.username='i' THEN tweets.username ELSE excluded.username END,
+            name=CASE WHEN excluded.username='i' THEN tweets.name ELSE excluded.name END,
+            url=CASE WHEN excluded.username='i' THEN tweets.url ELSE excluded.url END,
             classified_at=CASE WHEN tweets.text IS NOT excluded.text THEN NULL ELSE tweets.classified_at END,
             summary=CASE WHEN tweets.text IS NOT excluded.text THEN NULL ELSE tweets.summary END,
             tags=CASE WHEN tweets.text IS NOT excluded.text THEN NULL ELSE tweets.tags END,
             keywords=CASE WHEN tweets.text IS NOT excluded.text THEN NULL ELSE tweets.keywords END,
             text=excluded.text, media=excluded.media, links=excluded.links, raw=excluded.raw
-        """, (t["id"], t.get("author_id"), uname, u.get("name"), t.get("created_at"), text,
+        """, (t["id"], t.get("author_id"), uname, name, t.get("created_at"), text,
               f"https://x.com/{uname}/status/{t['id']}", json.dumps(ms), json.dumps(links),
               json.dumps(t, ensure_ascii=False), now))
         new += 0 if exists else 1
@@ -247,43 +321,90 @@ def cmd_import(args):
     print(f"imported {n} new from {args.file}")
 
 
-def cmd_fetch(args):
-    con = db()
-    bearer = refresh_token()
-    # Pages commit one by one and a normal run stops at the first page with nothing new,
-    # so a run that died midway would never revisit the pages after it. The marker makes
-    # the next run walk everything once.
-    marker = DATA / "fetch.incomplete"
-    full = args.full or marker.exists()
-    # Set the marker only once a page is stored and more remain. A run that fails on its
-    # first request stored nothing, and marking it would turn the next run into a full,
-    # paid walk of every bookmark (12-09: one 402 cost a 398-read walk).
+def own_id(bearer):
+    path = DATA / "me_id"  # /users/me is a billed read; the answer never changes
+    try:
+        cached = path.read_text().strip()
+        if cached.isdecimal():
+            return cached
+    except OSError:
+        pass
     me = api_get(bearer, "/users/me", {})["data"]["id"]
-    # X bills per post read. A daily run sees a handful of new bookmarks, so read small
-    # pages and stop at the first post already stored; a full walk uses big pages.
-    params = {"max_results": 100 if full else 5, "expansions": "author_id,attachments.media_keys",
-              "tweet.fields": TWEET_FIELDS, "user.fields": USER_FIELDS, "media.fields": MEDIA_FIELDS}
-    fetched = new = 0
-    pages = 0
-    while True:
-        page = api_get(bearer, f"/users/{me}/bookmarks", params)
-        pages += 1
-        got = page.get("data", [])
-        fetched += len(got)
-        page_new = upsert_page(con, page)
-        new += page_new
-        token_next = page.get("meta", {}).get("next_token")
-        # Bookmarks come newest-saved first: once a page holds a post we already have, we have caught up.
-        if not got or not token_next or (page_new < len(got) and not full):
-            break
-        marker.touch()
-        params["pagination_token"] = token_next
-    con.execute("INSERT INTO runs VALUES (?,?,?,?)",
-                (dt.datetime.now().isoformat(timespec="seconds"), fetched, new, f"pages={pages}"))
-    con.commit()
-    marker.unlink(missing_ok=True)
+    path.write_text(me)
+    return me
+
+
+def cmd_fetch(args):
+    """Walk bookmarks newest-saved first until the posts are ones a completed run already covered.
+
+    A run can stop early (spend cap, network). Its own posts are then stored, so "we have this one"
+    no longer means "we have everything below it": older bookmarks used to be lost for good. The
+    state file keeps the time up to which collection is complete, and where the walk stopped.
+    """
+    con = db()
+    path = DATA / "fetch_state.json"
+    try:
+        state = json.loads(path.read_text())
+    except (OSError, ValueError):
+        state = {}
+    legacy = DATA / "fetch.incomplete"  # marker of older versions: nothing is known to be complete
+    newest = con.execute("SELECT max(first_seen) FROM tweets").fetchone()[0] or ""
+    boundary = "" if args.full or legacy.exists() else state.get("complete_until", newest)
+    saved = resume = None if args.full else state.get("resume")
+    bearer = refresh_token()
+    me = own_id(bearer)
+    params = {"expansions": "attachments.media_keys", "tweet.fields": TWEET_FIELDS, "media.fields": MEDIA_FIELDS}
+    fetched = new = pages = 0
+    token = below = stopped = None
+    deep, caught_up = args.full, False
+    try:
+        while True:
+            query = {**params, "max_results": 100 if deep else 10, **({"pagination_token": token} if token else {})}
+            try:
+                page = api_get(bearer, f"/users/{me}/bookmarks", query)
+            except ApiError as e:
+                if e.status == 400 and below and token == saved:
+                    # The saved position expired: walk down to it from where the new posts ended.
+                    token, below = below, None
+                    continue
+                raise
+            pages += 1
+            got = page.get("data", [])
+            seen = []
+            for t in got:
+                row = con.execute("SELECT first_seen FROM tweets WHERE id=?", (t["id"],)).fetchone()
+                seen.append(row[0] if row else None)
+            fetched += len(got)
+            new += upsert_page(con, page)
+            token = page.get("meta", {}).get("next_token")
+            if not got or not token:
+                caught_up = True  # the last page X will give
+                break
+            # Look at the end of the page: one old post saved again sits on top and proves nothing.
+            tail = seen[-3:]
+            if resume and all(tail):
+                below, token, deep, resume = token, resume, True, None
+            elif all(first and first <= boundary for first in tail):
+                caught_up = True
+                break
+    except ApiError as e:
+        if not pages:
+            raise  # nothing was read; the state on disk still holds
+        stopped = e
+    finally:
+        if pages:
+            now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+            state = {"complete_until": now} if caught_up else {"complete_until": boundary, "resume": token}
+            path.write_text(json.dumps(state))
+            legacy.unlink(missing_ok=True)
+            con.execute("INSERT INTO runs VALUES (?,?,?,?)",
+                        (dt.datetime.now().isoformat(timespec="seconds"), fetched, new,
+                         f"pages={pages}" + ("" if caught_up else " partial")))
+            con.commit()
     total = con.execute("SELECT count(*) FROM tweets").fetchone()[0]
     print(f"fetched {fetched} in {pages} page(s), new {new}, total {total}")
+    if stopped:
+        print(f"stopped before catching up: {stopped}; the next run continues from there", file=sys.stderr)
 
 
 # ---------- classification (local only) ----------
@@ -1854,11 +1975,14 @@ def search_text(query, n=8):
         _, scored = rank(con, query, strict=False)
         top = [(score, r) for _, score, r in scored if score >= SEARCH_RELATIVE * scored[0][1]][:min(n, 20)] if scored else []
         keep = full_rows(con, [r for _, r in top])
+        stale = stale_days(con)
     finally:
         con.close()
+    # Collection once stopped for days with nothing but a log line to show for it.
+    note = (f"\n(주의: 북마크 수집이 {stale}일째 멈춰 있어 최근 저장한 글이 빠져 있을 수 있음)" if stale >= 2 else "")
     # Below the hook's floor a result is only the nearest post, not a match.
     return "\n".join(("" if score >= SEMANTIC_FLOOR or not getattr(rank, "dense", False) else "(약한 일치) ") + fmt_hit(r, source=SOURCE_CHARS)
-                     for (score, _), r in zip(top, keep)) if keep else "no matching bookmarks"
+                     for (score, _), r in zip(top, keep)) + note if keep else "no matching bookmarks" + note
 
 
 def cmd_search(args):
@@ -2231,25 +2355,61 @@ def cmd_stats(args):
     print(f"total {total}, classified {done}, last run {dict(last) if last else None}")
 
 
+BACKUPS = 5
+
+
+def cmd_backup(args):
+    """X only returns recent bookmarks, so the database is the sole copy of older ones."""
+    folder = DATA / "backups"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    target = folder / f"xb-{dt.date.today().isoformat()}.sqlite"
+    part = target.with_suffix(".part")
+    part.unlink(missing_ok=True)
+    con, copy = db_ro(), sqlite3.connect(part)
+    try:
+        con.backup(copy)
+        if copy.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            raise OSError("the copy failed its integrity check")
+    finally:
+        copy.close()
+        con.close()
+    _private(part, 0o600)
+    part.replace(target)
+    for old in sorted(folder.glob("xb-*.sqlite"))[:-BACKUPS]:
+        old.unlink()
+    print(f"backup {target.name}, {len(list(folder.glob('xb-*.sqlite')))} kept")
+
+
+def stale_days(con):
+    """Whole days since bookmarks were last read from X; 0 while collection is current."""
+    try:
+        last = con.execute("SELECT max(at) FROM runs").fetchone()[0]
+        return max(0, (dt.datetime.now() - dt.datetime.fromisoformat(last)).days) if last else 0
+    except (sqlite3.Error, ValueError, TypeError):
+        return 0
+
+
 def cmd_daily(args):
+    """Every step runs even when an earlier one fails: a spent X budget must not also stop
+    the posts already stored from being classified, indexed and exported."""
     import argparse
-    import urllib.error
-    cmd_fetch(argparse.Namespace(full=False))
-    try:
-        cmd_classify(argparse.Namespace(all=False, limit=0))
-    except urllib.error.URLError as e:
-        print(f"ollama unavailable, classification deferred: {e}", file=sys.stderr)
-    try:
-        cmd_embed(argparse.Namespace(all=False, limit=0))
-    except (OSError, ValueError) as e:
-        print(f"embedding deferred: {type(e).__name__}", file=sys.stderr)
-    cmd_export(args)
-    problems = vault_check()
-    print(f"vault check: {len(problems)} problem(s)" + (": " + "; ".join(problems[:5]) if problems else ""))
-    try:
-        cmd_hook_review(argparse.Namespace(n=500))
-    except Exception as e:  # the review is a report; it never fails the sync
-        print(f"hook review skipped: {e}", file=sys.stderr)
+    every = argparse.Namespace(all=False, limit=0, full=False, n=500)
+
+    def check(_):
+        problems = vault_check()
+        print(f"vault check: {len(problems)} problem(s)" + (": " + "; ".join(problems[:5]) if problems else ""))
+
+    failed = []
+    for name, step in (("fetch", cmd_fetch), ("classify", cmd_classify), ("embed", cmd_embed),
+                       ("export", cmd_export), ("vault check", check), ("backup", cmd_backup),
+                       ("hook review", cmd_hook_review)):
+        try:
+            step(every)
+        except (Exception, SystemExit) as e:
+            failed.append(name)
+            print(f"{name} failed: {type(e).__name__}: {e}", file=sys.stderr)
+    if failed:
+        sys.exit("daily run incomplete: " + ", ".join(failed))
 
 
 def single_run():
@@ -2291,6 +2451,7 @@ def main():
     s = sub.add_parser("tags", help="category/tag counts, or --merge OLD NEW")
     s.add_argument("--merge", nargs=2, metavar=("OLD", "NEW")); s.add_argument("--normalize", action="store_true"); s.add_argument("-n", type=int, default=60); s.set_defaults(f=cmd_tags)
     s = sub.add_parser("daily"); s.set_defaults(f=cmd_daily)
+    s = sub.add_parser("backup", help="copy the database to $XB_DATA/backups"); s.set_defaults(f=cmd_backup)
     a = p.parse_args()
     if a.cmd in ("fetch", "import", "classify", "embed", "export", "daily") or (a.cmd == "tags" and (a.merge or a.normalize)):
         _lock = single_run()  # noqa: F841 — held until exit
