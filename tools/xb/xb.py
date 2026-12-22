@@ -747,6 +747,17 @@ def untouched(path):
     return memo.strip() in ("", USER_SECTION) and "rating" not in keys and keys.get("read", "false") == "false"
 
 
+def inert(text):
+    """Text from a page or image, shown in a note without its links, images and HTML coming alive there.
+
+    A repository's README points to ./CONTRIBUTING; in a vault that is a link to a note that does not exist.
+    """
+    text = re.sub(r"!\[([^\]\n]*)\]\([^)\n]*\)", r"\1", text)
+    text = re.sub(r"\[([^\]\n]*)\]\((https?://[^)\s]+)[^)\n]*\)", r"\1 \2", text)
+    text = re.sub(r"\[([^\]\n]*)\]\([^)\n]*\)", r"\1", text)
+    return text.replace("[[", "[\\[").replace("](", "]\\(").replace("<", "\\<")
+
+
 def linked_callouts(extras):
     """What the post points to, folded: the note stays short and Obsidian's search still finds it."""
     out = []
@@ -756,8 +767,7 @@ def linked_callouts(extras):
             head = f"{head} {e['ref']}".strip()
         elif e["kind"] == "quote":
             head = f"{head} https://x.com/i/status/{e['ref']}".strip()
-        text = plain(e["text"], 3000).replace("[[", "[\\[")  # code in a page is not a link between notes
-        head = head.replace("[[", "[\\[")
+        text, head = inert(plain(e["text"], 3000)), inert(head)
         out += ["", f"> [!quote]- {KIND_KO[e['kind']]}" + (f": {head}" if head else "")]
         out += ["> " + line for line in text.split("\n") if line.strip()]
     return out
