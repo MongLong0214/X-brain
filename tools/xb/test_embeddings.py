@@ -1,6 +1,7 @@
 """Synthetic semantic-index regressions. No model, live data or network."""
 import os
 os.environ["XB_RERANK"] = "http://127.0.0.1:1"  # tests never reach a real reranker
+os.environ["XB_CONFIG"] = os.devnull  # nor read this machine's settings
 import argparse
 import urllib.request
 from array import array
@@ -310,7 +311,7 @@ class EmbeddingTests(Fixture):
             xb.ollama('synthetic')
             payload = json.loads(build.return_value.open.call_args.args[0].data)
             self.assertEqual(payload['format']['properties']['category']['enum'], xb.CATEGORIES)
-            self.assertEqual(payload['keep_alive'], 0)
+            self.assertEqual(payload['keep_alive'], '30s')
 
     def test_only_complete_known_korean_compounds_are_split(self):
         self.assertEqual(xb.query_terms('형식검증이'), ['formal', 'verification'])

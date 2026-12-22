@@ -14,6 +14,7 @@ import json
 import math
 import os
 os.environ["XB_RERANK"] = "http://127.0.0.1:1"  # tests never reach a real reranker
+os.environ["XB_CONFIG"] = os.devnull  # nor read this machine's settings
 from pathlib import Path
 import random
 import re
@@ -400,7 +401,7 @@ class Proven(Fixture):
         rows = [json.loads(line) for line in xb.HOOK_LOG.read_text().splitlines()]
         self.assertEqual(len(rows), CASES)
         for row in rows:
-            self.assertEqual(set(row), {"at","terms","passed","kept","weights","ids","relative_trimmed","cap_trimmed","rerank","hints","fallback"})
+            self.assertEqual(set(row), {"at","s","ms","terms","passed","kept","weights","ids","hint_ids","recall","relative_trimmed","cap_trimmed","rerank","hints","fallback"})
             self.assertEqual(row['ids'], ['1'])
             self.assertEqual((row['terms'],row['passed'],row['kept']),(1,1,1))
             self.assertNotIn("blender", json.dumps(row))
@@ -443,7 +444,7 @@ class Proven(Fixture):
         out = [json.loads(l) for l in p.stdout.splitlines()]
         self.assertEqual(len(out),6)
         self.assertEqual(out[0]['id'],0)
-        self.assertEqual(out[1]['result']['tools'],[xb.MCP_TOOL])
+        self.assertEqual(out[1]['result']['tools'],[xb.MCP_TOOL, xb.MCP_GET, xb.MCP_LIST])
         self.assertIs(out[1]['result']['tools'][0]['annotations']['readOnlyHint'],True)
         self.assertEqual(out[2]['result'],{})
         self.assertEqual(out[3]['error']['code'],-32601)
@@ -589,8 +590,8 @@ class Violations(Fixture):
         self.row(summary='blender guide')
         claude = json.loads(self.hook({'prompt':'blender'}))['hookSpecificOutput']['additionalContext']
         history = [{'role':'user','content':'x'*1000}]*200   # a long session: payload far past 64 KB
-        def hermes(message):
-            return self.hook({'hook_event_name':'pre_llm_call','tool_name':None,'session_id':'s',
+        def hermes(message, session=iter(range(99))):
+            return self.hook({'hook_event_name':'pre_llm_call','tool_name':None,'session_id':f's{next(session)}',
                               'extra':{'user_message':message,'conversation_history':history,'platform':'cli'}})
         self.assertEqual(json.loads(hermes('blender')), {'context': claude})
         parts = [{'type':'image_url','image_url':{'url':'data:x'}},{'type':'text','text':'blender'}]
@@ -606,12 +607,12 @@ class Violations(Fixture):
             xb.rank.dense, xb.rank.intent, xb.rank.loose = True, intent, [(1, .6, row)]
             return ['blender'], []
         calls = []
-        def fake_scores(query, rows, timeout=1.5):
+        def fake_scores(query, rows, timeout=1.5, passages=()):
             calls.append(len(rows))
             return score
         with patch.object(xb, 'rank', fake_rank), patch.object(xb, 'rerank_scores', fake_scores):
             # intent, reranker scores -> attached post, candidate lines
-            for intent, score, attached, hinted in ((.9, [0.5], True, False), (.9, [-3.0], False, True),
+            for intent, score, attached, hinted in ((.9, [0.5], True, False), (.9, [-2.0], False, True), (.9, [-3.0], False, False),
                                                     (.9, [-7.0], False, False), (.9, None, False, False),
                                                     (.3, [9.0], False, True), (.1, [9.0], False, False),
                                                     (None, [9.0], False, True)):
@@ -637,7 +638,7 @@ class Violations(Fixture):
         def fake_rank(con, prompt, strict=True):
             xb.rank.dense, xb.rank.intent, xb.rank.loose = True, .3, [(1, .6, row)]
             return ['blender'], []
-        with patch.object(xb, 'rank', fake_rank), patch.object(xb, 'rerank_scores', lambda q, r, timeout=1.5: [-2.0]):
+        with patch.object(xb, 'rank', fake_rank), patch.object(xb, 'rerank_scores', lambda q, r, timeout=1.5, passages=(): [-2.0]):
             out = json.loads(self.hook({'prompt': 'blender tools for anatomy video'}))
             self.assertEqual(out['hookSpecificOutput']['additionalContext'], text)
             hermes = json.loads(self.hook({'hook_event_name': 'pre_llm_call',

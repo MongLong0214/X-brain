@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 os.environ["XB_RERANK"] = "http://127.0.0.1:1"  # tests never reach a real reranker
+os.environ["XB_CONFIG"] = os.devnull  # nor read this machine's settings
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -213,7 +214,7 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(output["hookEventName"], "UserPromptSubmit")
         self.assertIn(cli.stdout.strip(), output["additionalContext"])
         log = json.loads(xb.HOOK_LOG.read_text())
-        self.assertEqual(set(log), {"at", "terms", "passed", "kept", "weights", "ids", "relative_trimmed", "cap_trimmed", "rerank", "hints", "fallback"})
+        self.assertEqual(set(log), {"at","s","ms","terms","passed","kept","weights","ids","hint_ids","recall","relative_trimmed","cap_trimmed","rerank","hints","fallback"})
         self.assertEqual(log["ids"], [xb.log_id("topic")])
         self.assertNotIn("Blender", json.dumps(log))
         self.assertEqual(xb.DB.read_bytes(), before)

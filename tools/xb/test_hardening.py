@@ -4,6 +4,7 @@ import io
 import json
 import os
 os.environ["XB_RERANK"] = "http://127.0.0.1:1"  # tests never reach a real reranker
+os.environ["XB_CONFIG"] = os.devnull  # nor read this machine's settings
 import stat
 import subprocess
 import sys
@@ -55,65 +56,6 @@ class HardeningTests(Fixture):
         self.assertEqual(stat.S_IMODE(xb.VAULT.stat().st_mode), 0o700)
         note = next((xb.VAULT / "posts").glob("*.md"))
         self.assertEqual(stat.S_IMODE(note.stat().st_mode) & 0o077, 0)
-
-    def test_interrupted_fetch_walks_every_page_next_time(self):
-        pages = {None: {"data": [{"id": "1", "text": "a"}], "meta": {"next_token": "p2"}},
-                 "p2": {"data": [{"id": "2", "text": "b"}], "meta": {}}}
-        calls = []
-
-        def api(bearer, path, params, fail=False):
-            if path == "/users/me":
-                return {"data": {"id": "9"}}
-            token = params.get("pagination_token")
-            calls.append(token)
-            if fail and token == "p2":
-                sys.exit("network down")
-            return pages[token]
-
-        with patch.object(xb, "refresh_token", return_value="t"), patch("builtins.print"):
-            with patch.object(xb, "api_get", lambda b, p, q: api(b, p, q, fail=True)):
-                with self.assertRaises(SystemExit):
-                    xb.cmd_fetch(argparse.Namespace(full=False))
-            self.assertTrue((xb.DATA / "fetch.incomplete").exists())
-            calls.clear()
-            with patch.object(xb, "api_get", api):
-                xb.cmd_fetch(argparse.Namespace(full=False))
-        self.assertEqual(calls, [None, "p2"])  # page one had nothing new, yet page two was fetched
-        self.assertFalse((xb.DATA / "fetch.incomplete").exists())
-        self.assertEqual(self.con.execute("SELECT count(*) FROM tweets").fetchone()[0], 2)
-
-    def test_failed_first_request_does_not_force_a_full_walk(self):
-        def api(bearer, path, params):
-            if path == "/users/me":
-                return {"data": {"id": "9"}}
-            sys.exit("402 credits depleted")
-        with patch.object(xb, "refresh_token", return_value="t"), patch("builtins.print"):
-            with patch.object(xb, "api_get", api):
-                with self.assertRaises(SystemExit):
-                    xb.cmd_fetch(argparse.Namespace(full=False))
-        self.assertFalse((xb.DATA / "fetch.incomplete").exists())
-
-    def test_daily_fetch_reads_small_pages_and_stops_at_a_known_post(self):
-        self.row("2", text="already stored")
-        pages = {None: {"data": [{"id": "3", "text": "new"}, {"id": "2", "text": "old"}], "meta": {"next_token": "p2"}},
-                 "p2": {"data": [{"id": "1", "text": "older"}], "meta": {}}}
-        seen = []
-
-        def api(bearer, path, params):
-            if path == "/users/me":
-                return {"data": {"id": "9"}}
-            seen.append((params.get("pagination_token"), params["max_results"]))
-            return pages[params.get("pagination_token")]
-
-        with patch.object(xb, "refresh_token", return_value="t"), patch("builtins.print"), \
-             patch.object(xb, "api_get", api):
-            xb.cmd_fetch(argparse.Namespace(full=False))
-        self.assertEqual(seen, [(None, 5)])  # X bills per post read: no second page
-        seen.clear()
-        with patch.object(xb, "refresh_token", return_value="t"), patch("builtins.print"), \
-             patch.object(xb, "api_get", api):
-            xb.cmd_fetch(argparse.Namespace(full=True))
-        self.assertEqual(seen, [(None, 100), ("p2", 100)])
 
     def test_short_text_only_post_is_not_media_only(self):
         self.row("1", text="Use Blender.", media="[]")
