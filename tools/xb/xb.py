@@ -2328,9 +2328,10 @@ def search_text(query, n=8):
     con = db_ro()
     try:
         found = find(con, query)
-        best = max((score for score, _ in found), default=0)
-        top = [(score, r) for score, r in found if score >= max(SEARCH_RELATIVE * best, SEARCH_FLOOR if find.dense else 0)]
-        top = top[:min(n, FIND_MAX)]
+        # What the reranker vouches for is shown however far apart the wording is.
+        floor = max(SEARCH_RELATIVE * max((score for score, _ in found), default=0), SEARCH_FLOOR if find.dense else 0)
+        top = [(score, r) for score, r in found
+               if score >= floor or find.logits.get(r["id"], FIND_WEAK - 1) >= FIND_WEAK][:min(n, FIND_MAX)]
         keep = full_rows(con, [r for _, r in top])
         why = [passage_text(con, find.passages[r["id"]]) if r["id"] in find.passages else "" for r in keep]
         stale = stale_days(con)
