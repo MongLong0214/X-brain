@@ -196,8 +196,9 @@ class CollectionTests(Fixture):
     def test_only_the_scheduled_job_may_read_when_told_so(self):
         x = FakeX(["1"])
         with patch.dict(os.environ, {"XB_SCHEDULED_ONLY": "1"}):
-            with self.assertRaises(SystemExit):
+            with self.assertRaises(SystemExit), patch.object(xb, "refresh_token") as rotated:
                 self.run_fetch(x)
+            rotated.assert_not_called()
             with patch.dict(os.environ, {"XB_SCHEDULED": "1"}):
                 self.run_fetch(x)
         self.assertEqual(self.stored(), {"1"})

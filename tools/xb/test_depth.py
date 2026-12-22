@@ -312,6 +312,13 @@ class VaultTests(DepthFixture):
         self.assertIn("> [!quote]- 이미지 글자\n> Bloom filter\n> ## 메모\n> last line", note)
         self.assertEqual(self.export(), {next(iter(self.export())): note})  # stable
 
+    def test_code_in_linked_content_makes_no_vault_links(self):
+        self.row("123456", text="look")
+        self.extra("123456", "image", "use [[duration]] here", title="[[x]]")
+        note, = self.export().values()
+        self.assertNotIn("[[duration]]", note)
+        self.assertNotIn("[[x]]", note)
+
     def test_a_renamed_author_keeps_one_note_and_the_owners_text(self):
         self.row("123456", text="look", username="old")
         self.export()

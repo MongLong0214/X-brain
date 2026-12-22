@@ -168,9 +168,13 @@ def _spend(add=0.0):
     return month.get("total", 0.0), sum(v for v in day.values() if isinstance(v, (int, float)))
 
 
-def api_get(bearer, path, params):
+def check_scheduled():
     if os.environ.get("XB_SCHEDULED_ONLY") == "1" and os.environ.get("XB_SCHEDULED") != "1":
         raise ApiError("X API reads cost money; XB_SCHEDULED_ONLY allows them from the scheduled job only")
+
+
+def api_get(bearer, path, params):
+    check_scheduled()
     price = PRICE_BOOKMARK if path.endswith("/bookmarks") else PRICE_USER
     worst = price * int(params.get("max_results", 1))
     month, day = _spend()
@@ -386,6 +390,7 @@ def cmd_fetch(con, args):
     newest = con.execute("SELECT max(first_seen) FROM tweets").fetchone()[0] or ""
     boundary = "" if args.full or legacy.exists() else state.get("complete_until", newest)
     saved = resume = None if args.full else state.get("resume")
+    check_scheduled()  # before the token is rotated for nothing
     bearer = refresh_token()
     me = own_id(bearer)
     params = {"expansions": "attachments.media_keys", "tweet.fields": TWEET_FIELDS, "media.fields": MEDIA_FIELDS}
@@ -751,7 +756,8 @@ def linked_callouts(extras):
             head = f"{head} {e['ref']}".strip()
         elif e["kind"] == "quote":
             head = f"{head} https://x.com/i/status/{e['ref']}".strip()
-        text = plain(e["text"], 3000)
+        text = plain(e["text"], 3000).replace("[[", "[\\[")  # code in a page is not a link between notes
+        head = head.replace("[[", "[\\[")
         out += ["", f"> [!quote]- {KIND_KO[e['kind']]}" + (f": {head}" if head else "")]
         out += ["> " + line for line in text.split("\n") if line.strip()]
     return out
