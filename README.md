@@ -119,7 +119,7 @@ Add a `UserPromptSubmit` hook to `~/.claude/settings.json`:
 }
 ```
 
-On each prompt the hook reads the prompt as JSON from stdin. It then prints either nothing, or a single `hookSpecificOutput.additionalContext` block listing the matching posts. That block is labelled as third-party reference material, not as instructions.
+On each prompt the hook reads the prompt as JSON from stdin. It then prints either nothing, or a single `hookSpecificOutput.additionalContext` block listing the matching posts. That block is labelled as third-party reference material, not as instructions. Messages relayed from other agents get nothing. Of a prompt over 3,000 characters only its two ends are read, because what is asked stands before or after the pasted material.
 
 The hook always exits 0, so a hook failure never blocks a prompt. New sessions pick up the hook automatically. Sessions that are already running need a restart or a resume.
 
