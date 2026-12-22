@@ -369,8 +369,8 @@ class SessionTests(DepthFixture):
         self.assertEqual(xb.shown_before(key), ({"7"}, {"7", "8"}))
 
     def test_recall_means_a_saved_thing_not_any_past_tense(self):
-        for prompt in ("썸네일 모음 저장해둔 거 있어?", "북마크중에 seo관련정보좀 리스팅해줘", "심리 상담 이야기 읽었는데 어디였지",
-                       "브랜드 컬러 모음 있었는데", "저번에 본 글 다시 찾아줘", "쇼츠 조회수 뚫는 법 저장해뒀던 거 있잖아",
+        for prompt in ("썸네일 모음 저장해둔 거 있어?", "북마크중에 디자인 자료좀 뽑아줘", "수면 연구 이야기 읽었는데 어디였지",
+                       "무료 폰트 모음 있었는데", "저번에 본 글 다시 찾아줘", "발표 자료 만드는 법 저장해뒀던 거 있잖아",
                        "the thread i saved about evals", "i saw a post on graph rag", "there was that repo list"):
             self.assertTrue(xb.recall_request(prompt), prompt)
         for prompt in ("설정 파일 저장해줘", "아까 에러가 있었는데 고쳐줘", "I saved the file, run the tests",
