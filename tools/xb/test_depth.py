@@ -401,6 +401,15 @@ class VaultTests(DepthFixture):
         self.assertNotIn("[[duration]]", note)
         self.assertNotIn("[[x]]", note)
 
+    def test_links_images_and_html_in_linked_content_stay_text(self):
+        self.row("123456", text="look")
+        self.extra("123456", "link", "See [contributing](./CONTRIBUTING.md) and [site](https://a.example/x \"t\") "
+                   "![logo](https://t.example/pixel.png) [![badge](b.svg)](docs/release.md) <img src=https://t.example/p.gif>")
+        note, = self.export().values()
+        self.assertIn("See contributing and site https://a.example/x logo badge", note)
+        self.assertNotIn("pixel.png", note)
+        self.assertNotRegex(note.split("> [!quote]-")[1], r"\]\(|(?<!\\)<img")
+
     def test_a_renamed_author_keeps_one_note_and_the_owners_text(self):
         self.row("123456", text="look", username="old")
         self.export()
