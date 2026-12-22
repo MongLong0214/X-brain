@@ -1833,9 +1833,16 @@ def split_passages(text, limit):
     return (out + [now] if now else out)[:limit]
 
 
+def whole_text(row):
+    """Everything known about a post in one text; its vector finds questions that mix subject and detail."""
+    return " ".join(filter(None, [plain(row["summary"], 1000), *string_list(row["tags"]), *string_list(row["keywords"]),
+                                  without_urls(row["text"])[:1500]])).strip()
+
+
 def passages_of(con, row):
     """[(kind, text)] the post's summary and source vectors do not cover."""
-    out = [("text", part) for part in split_passages(without_urls(row["text"])[1200:], 6)]
+    out = [("whole", whole_text(row))] if searchable_post(row) and whole_text(row) else []
+    out += [("text", part) for part in split_passages(without_urls(row["text"])[1200:], 6)]
     for e in extras_of(con, row["id"]):
         title = plain(e["title"], 200)
         parts = split_passages(without_urls(e["text"]), 5) or [""]
@@ -1861,11 +1868,60 @@ def embed_passages(con, row):
     return len(found)
 
 
-def passage_matches(con, views):
+# Word search over everything stored about a post. Vectors blur names: "TradingAgents", written in the post
+# and in the question, was not among the first twenty by meaning alone.
+WORDS_SCHEMA = "CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(id UNINDEXED, own, linked)"
+WORD_RX = re.compile(r"[a-z0-9]+(?:[.+#_-]+[a-z0-9]+)*[+#]*|[가-힣]+|[\u3040-\u30ff\u3400-\u9fff]+")
+
+
+def index_words(text, query=False):
+    """Words for the index: Latin words whole and in parts, Korean, Japanese and Chinese in pairs of letters."""
+    out = []
+    for word in WORD_RX.findall(normalize_text(without_urls(text)).lower()):
+        if word[0] > "\u3000":
+            out += [word[i:i + 2] for i in range(len(word) - 1)] or [word]
+            if query:  # 블렌더 also asks for blender
+                out += [w for ko, en in KO_EN.items() if word.startswith(ko) for w in en.split()]
+            continue
+        parts = [p for p in re.split(r"[.+#_-]+", word) if p]
+        out += parts
+        if len(parts) > 1:
+            out.append("".join(parts))
+        if len(word) > 4 and word.endswith("s"):
+            out.append(word[:-1])
+    return out
+
+
+def embed_words(con):
+    """Rebuild the word index; about two seconds for a thousand posts."""
+    con.execute(WORDS_SCHEMA)
+    con.execute("DELETE FROM words")
+    for row in con.execute("SELECT * FROM tweets").fetchall():
+        if isinstance(row["id"], str) and row["id"]:
+            own = " ".join([plain(row["username"], 80), plain(row["name"], 80), whole_text(row),
+                            without_urls(row["text"])[1500:]])
+            linked = " ".join(plain(e["title"], 200) + " " + plain(e["text"], 6000) for e in extras_of(con, row["id"]))
+            con.execute("INSERT INTO words VALUES (?,?,?)",
+                        (row["id"], " ".join(index_words(own)), " ".join(index_words(linked))))
+    con.commit()
+
+
+def word_matches(con, query):
+    """{post id: 0..1} by BM25, the best match being 1."""
+    ask = " OR ".join(f'"{w}"' for w in list(dict.fromkeys(index_words(plain(query, 4000), True)))[:200])
+    try:
+        found = {i: -s for i, s in con.execute("SELECT id, bm25(words) FROM words WHERE words MATCH ?", (ask,))} if ask else {}
+    except sqlite3.Error:
+        return {}  # a database written before the word index existed, or SQLite without FTS5
+    best = max(found.values(), default=0)
+    return {i: s / best for i, s in found.items()} if best > 0 else {}
+
+
+def passage_matches(con, views, kind="kind<>'whole'"):
     """{post id: (cosine, rowid)} of each post's closest passage to any view of the query."""
     best = {}
     try:
-        for ident, rowid, blob in con.execute("SELECT id, rowid, vector FROM passages"):
+        for ident, rowid, blob in con.execute(f"SELECT id, rowid, vector FROM passages WHERE {kind}"):
             try:
                 vector = stored_vector(blob)
             except ValueError:
@@ -1886,6 +1942,11 @@ def cmd_embed(args):
     done = failed = pieces = 0
     try:
         con.execute(INDEX_SCHEMA)
+        try:
+            embed_words(con)
+        except sqlite3.Error as e:  # SQLite without FTS5: search goes by meaning alone
+            con.rollback()
+            print(f"word index skipped: {type(e).__name__}", file=sys.stderr)
         if "terms" not in {r[1] for r in con.execute("PRAGMA table_info(search_embeddings)")}:
             con.execute("ALTER TABLE search_embeddings ADD COLUMN terms TEXT")
         rows = con.execute("SELECT * FROM tweets ORDER BY id LIMIT 10000").fetchall()
@@ -1979,10 +2040,11 @@ def query_views(query):
     return views
 
 
-def rank(con, query, strict=True):
+def rank(con, query):
+    """The hook's candidates: posts that pass every veto, in order of score."""
     rank.dense = False  # set only when the scores returned are cosines
-    rank.passages = {}  # explicit search: the passage that made each post match
-    rank.loose = []     # strict calls: the nearest posts without vetoes, for the reranker
+    rank.passages = {}  # the passage that matched better than the post itself
+    rank.loose = []     # the nearest posts without vetoes, for the reranker
     rank.fallback = False  # the embedding request was made and failed
     start = time.monotonic()
     terms = query_terms(query)
@@ -2076,8 +2138,6 @@ def rank(con, query, strict=True):
             cosine = max(vector_similarity(q, v, n2) for q, n2 in views for v in vectors)
             if row["id"] in inside and inside[row["id"]][0] - PASSAGE_MARGIN > cosine:
                 rank.passages[row["id"]] = inside[row["id"]][1]
-                if not strict:
-                    cosine = inside[row["id"]][0] - PASSAGE_MARGIN
             dense.append((cosine, row, body, labels, eligible))
         # Compare against ALL valid candidates, before any lexical veto. Removing
         # a close runner-up must never manufacture a confident semantic margin.
@@ -2092,32 +2152,26 @@ def rank(con, query, strict=True):
             # Removing one must not manufacture confidence in an unrelated post.
             if not eligible:
                 continue
-            vetoed = strict and not required <= body
+            vetoed = not required <= body
             meta = {t for label in labels for t in label}
             unmatched = (set(terms) & meta) - body
             unmatched = {t for t in unmatched if not _matcher(t)(
                 without_urls(row["summary"]) + " " + without_urls(row["text"]))}
             independent = (separated and row["id"] == leader[1]["id"]
                            and not unmatched - CONCEPTS)
-            vetoed = vetoed or (strict and unmatched and not independent)
+            vetoed = vetoed or (unmatched and not independent)
             score = cosine + .10 * lex_scores.get(row["id"], 0) / best
             if independent:
                 # The unambiguous dense leader earns the same bounded bonus as
                 # a perfect lexical match, without requiring shared words.
                 score = cosine + .10
-            if not vetoed and score >= (SEMANTIC_FLOOR if strict else SEARCH_FLOOR):
+            if not vetoed and score >= SEMANTIC_FLOOR:
                 scored.append((len(set(terms) & body), score, row))
-            if strict:
-                # The bars for attaching a post outright were calibrated on its own two vectors. A match
-                # inside linked content goes to the reranker, which reads that passage itself.
-                nearest = max(score, inside[row["id"]][0] - PASSAGE_MARGIN if row["id"] in rank.passages else 0)
-                if nearest >= SEARCH_FLOOR:
-                    loose.append((len(set(terms) & body), nearest, row))
-        if not strict:
-            # Posts not embedded yet (new since the last `xb embed`) would vanish from a
-            # search that asked for them; list their lexical matches as weak results.
-            indexed = {c[0]["id"] for c in candidates}
-            scored += [(overlap, SEARCH_FLOOR, row) for overlap, _, row in lexical if row["id"] not in indexed]
+            # The bars for attaching a post outright were calibrated on its own two vectors. A match
+            # inside linked content goes to the reranker, which reads that passage itself.
+            nearest = max(score, inside[row["id"]][0] - PASSAGE_MARGIN if row["id"] in rank.passages else 0)
+            if nearest >= SEARCH_FLOOR:
+                loose.append((len(set(terms) & body), nearest, row))
         rank.dense = True
         rank.loose = heapq.nlargest(RERANK_TOP, loose, key=lambda x: x[1])
         return terms, heapq.nlargest(20, scored, key=lambda x: x[1])
@@ -2126,6 +2180,77 @@ def rank(con, query, strict=True):
     finally:
         if pool is not None:
             pool.shutdown(wait=True)
+
+
+FIND_MAX = 20         # results of an explicit search
+FIND_READ = 10        # how many of them the reranker reads; reading 20 found one more answer in 640
+WORD_WEIGHT = .07     # .05 to .10 gave the same result on 640 questions
+FIND_WEAK = -4.0      # below this logit 2 to 8% of results were right, above it 17% rising to 92%
+RERANK_WEIGHT = .015  # per unit of relevance logit; .01 to .03 gave the same result
+
+
+def find(con, query):
+    """Explicit search: [(score, row)], best first. Meaning and words choose the posts, the reranker orders them.
+
+    There are no vetoes here: the reader asked, and judges what comes back.
+    """
+    find.passages, find.logits, find.dense = {}, {}, False
+    query = plain(query, 16000)
+    if not normalize_text(query).strip():
+        return []
+    rows = {r["id"]: r for r in con.execute("""SELECT id, substr(created_at,1,32) AS created_at,
+        substr(username,1,80) AS username, substr(url,1,512) AS url, substr(tags,1,32768) AS tags,
+        substr(keywords,1,32768) AS keywords, substr(summary,1,1000) AS summary, substr(text,1,16000) AS text
+        FROM tweets ORDER BY id LIMIT 10000""") if isinstance(r["id"], str) and r["id"] and searchable_post(r)}
+    words = {i: w for i, w in word_matches(con, query).items() if i in rows}
+    near = nearest_posts(con, query, rows)
+    if near is None and not words:
+        return [(score, row) for _, score, row in lexical_rank(con, query)[1]]  # no index at all
+    find.dense = near is not None
+    # A post without a vector can still be found by its words, and one saved since the last `xb embed` by its tags.
+    scores = {i: (near or {}).get(i, SEARCH_FLOOR - .05) + WORD_WEIGHT * words.get(i, 0)
+              for i in {*(near or {}), *words}}
+    if near is not None and len(near) < len(rows):
+        scores.update({r["id"]: SEARCH_FLOOR for _, _, r in lexical_rank(con, query)[1] if r["id"] not in near})
+    top = heapq.nlargest(FIND_MAX, scores, key=lambda i: (scores[i], i))
+    read = top[:FIND_READ]
+    inside = [i for i in read if i in find.passages]
+    logits = rerank_scores(query, [rows[i] for i in read + inside], timeout=5,
+                           passages=[""] * len(read) + [raw_passage(con, find.passages[i]) for i in inside])
+    if logits:
+        find.logits = dict(zip(read, logits))
+        for i, logit in zip(inside, logits[len(read):]):
+            find.logits[i] = max(find.logits[i], logit)
+        read.sort(key=lambda i: scores[i] + RERANK_WEIGHT * find.logits[i], reverse=True)
+    return [(scores[i], rows[i]) for i in read + top[FIND_READ:]]
+
+
+def nearest_posts(con, query, rows):
+    """{post id: similarity} from the post's own vectors and its passages; None without an index or Ollama."""
+    try:
+        stored = [r for r in con.execute("SELECT id, fingerprint, summary_vector, source_vector FROM search_embeddings "
+                                         "WHERE version=?", (INDEX_VERSION,)) if r["id"] in rows]
+        if not stored:
+            return None
+        view = tuple(embed_texts([normalize_text(query)], timeout=3.5)[0])
+        view = (view, math.hypot(*view) ** 2)
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return None
+    whole, inside = passage_matches(con, [view], "kind='whole'"), passage_matches(con, [view])
+    out = {}
+    for r in stored:
+        try:
+            if r["fingerprint"] != source_fingerprint(rows[r["id"]]):
+                continue
+            own = max(vector_similarity(view[0], stored_vector(r[f]), view[1]) for f in ("summary_vector", "source_vector"))
+        except (ValueError, TypeError, OverflowError):
+            continue  # one damaged index row must not hide the healthy ones
+        score = (own + whole[r["id"]][0]) / 2 if r["id"] in whole else own
+        if r["id"] in inside and inside[r["id"]][0] - PASSAGE_MARGIN > own:
+            find.passages[r["id"]] = inside[r["id"]][1]
+            score = max(score, inside[r["id"]][0] - PASSAGE_MARGIN)
+        out[r["id"]] = score
+    return out
 
 
 SOURCE_CHARS = 700  # original post text shown with each lookup result
@@ -2202,20 +2327,24 @@ def search_text(query, n=8):
         return "no matching bookmarks"
     con = db_ro()
     try:
-        # A search the reader asked for wants the nearest posts, not the hook's
-        # proof: no lexical vetoes, a lower floor, and the reader picks.
-        _, scored = rank(con, query, strict=False)
-        top = [(score, r) for _, score, r in scored if score >= SEARCH_RELATIVE * scored[0][1]][:min(n, 20)] if scored else []
+        found = find(con, query)
+        best = max((score for score, _ in found), default=0)
+        top = [(score, r) for score, r in found if score >= max(SEARCH_RELATIVE * best, SEARCH_FLOOR if find.dense else 0)]
+        top = top[:min(n, FIND_MAX)]
         keep = full_rows(con, [r for _, r in top])
-        why = [passage_text(con, rank.passages[r["id"]]) if r["id"] in getattr(rank, "passages", {}) else ""
-               for r in keep]
+        why = [passage_text(con, find.passages[r["id"]]) if r["id"] in find.passages else "" for r in keep]
         stale = stale_days(con)
     finally:
         con.close()
     # Collection once stopped for days with nothing but a log line to show for it.
     note = (f"\n(주의: 북마크 수집이 {stale}일째 멈춰 있어 최근 저장한 글이 빠져 있을 수 있음)" if stale >= 2 else "")
-    # Below the hook's floor a result is only the nearest post, not a match.
-    return "\n".join(("" if score >= SEMANTIC_FLOOR or not getattr(rank, "dense", False) else "(약한 일치) ") + fmt_hit(r, source=SOURCE_CHARS) + found
+
+    def weak(score, ident):
+        """The nearest post, but hardly a match."""
+        if find.logits:
+            return find.logits.get(ident, FIND_WEAK - 1) < FIND_WEAK
+        return find.dense and score < SEMANTIC_FLOOR
+    return "\n".join(("(약한 일치) " if weak(score, r["id"]) else "") + fmt_hit(r, source=SOURCE_CHARS) + found
                      for (score, _), r, found in zip(top, keep, why)) + note if keep else "no matching bookmarks" + note
 
 
@@ -2404,11 +2533,11 @@ def rerank_doc(row, passage=""):
     return f"{plain(row['summary'], 1000)} — {text}"
 
 
-def raw_passage(con, ident):
+def raw_passage(con, rowid):
     try:
-        found = con.execute("SELECT text FROM passages WHERE rowid=?", (rank.passages[ident],)).fetchone()
+        found = con.execute("SELECT text FROM passages WHERE rowid=?", (rowid,)).fetchone()
         return found["text"] if found else ""
-    except (sqlite3.Error, KeyError, AttributeError):
+    except sqlite3.Error:
         return ""
 
 
@@ -2461,7 +2590,8 @@ def hook_hits(con, prompt):
     if not keep and maximum and ranked and getattr(rank, "dense", False) and getattr(rank, "loose", None):
         # The cosine gate misses posts a cross-encoder reading prompt and post together can vouch for.
         loose = rank.loose[:RERANK_TOP]
-        scores = rerank_scores(prompt, [r for _, _, r in loose], passages=[raw_passage(con, r["id"]) for _, _, r in loose])
+        scores = rerank_scores(prompt, [r for _, _, r in loose], passages=[
+            raw_passage(con, rank.passages[r["id"]]) if r["id"] in getattr(rank, "passages", {}) else "" for _, _, r in loose])
         if scores:
             order = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
             best = order[0]
@@ -2474,9 +2604,9 @@ def hook_hits(con, prompt):
                 # let the agent, a far better judge than these gates, decide.
                 hook_hits.hints = [loose[i][2] for i in order]
     if recall and not keep and not hook_hits.hints:
-        _, nearest = rank(con, prompt, strict=False)
-        if getattr(rank, "dense", False):
-            hook_hits.hints = [r for _, score, r in nearest[:RERANK_TOP] if score >= RECALL_FLOOR]
+        nearest = find(con, prompt)
+        if find.dense:
+            hook_hits.hints = [r for score, r in nearest[:RERANK_TOP] if score >= RECALL_FLOOR]
     rank.reuse = None
     hook_hits.last = {"terms": len(terms), "passed": len(scored), "kept": len(keep), "rerank": reranked,
                       "hints": len(hook_hits.hints), "fallback": bool(getattr(rank, "fallback", False)),

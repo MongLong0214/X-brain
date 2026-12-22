@@ -49,7 +49,7 @@ X bookmarks API ──fetch──▶ SQLite (local) ◀──enrich── linked
 | Fetch | Walks bookmarks newest first until it reaches posts an earlier *completed* run covered. If the spend cap or the network stops it, the next run picks up from there | X API |
 | Enrich | Linked pages (a repository's README for GitHub), quoted posts and author names (X's public embed endpoint, free), X articles, and text in images through the macOS Vision framework | Public web, then local |
 | Classify | Summary, one category and specific tags per post. A post with little text of its own is judged by what it points to | Local Ollama |
-| Embed | Two BGE-M3 vectors per post, plus one per passage of long text and linked content | Local Ollama |
+| Embed | Three BGE-M3 vectors per post, one per passage of long text and linked content, and a word index | Local Ollama |
 | Export | One note per post, one map of contents per category, a dashboard. Your own notes below `## 메모` survive re-export | Local files |
 | Backup | A checked copy of the database per day, five kept. X only returns recent bookmarks, so older ones exist nowhere else | Local files |
 
@@ -183,7 +183,13 @@ The hook prefers attaching nothing to attaching something wrong.
 8. **Asking for something saved.** "the thumbnail list I bookmarked", "…있었는데" and "읽었던 글" ask for the collection itself. For these the hook runs a full search, whatever the filters above say.
 9. **Once per session.** A post already shown in a session is not shown again. Session ids are stored hashed in the hook log.
 
-**Search is separate from the hook.** `xb search` and `xb_search` rank by similarity without the hook's vetoes and return the nearest posts (floor 0.50), because the reader asked and can judge. A result under the hook's floor is prefixed `(약한 일치)`: nearest post, usually unrelated.
+**Search is separate from the hook.** `xb search` and `xb_search` have no vetoes, because the reader asked and can judge. Three signals decide:
+
+1. *Meaning*: the question's vector against the post's vectors and its passages.
+2. *Words*: BM25 over everything stored about a post (SQLite FTS5), at most .07. Vectors blur names, so a product mentioned in the post and in the question used to be missed.
+3. *A second reading*: the local reranker reads the question against the ten best posts and orders them.
+
+A result the reranker thinks little of is prefixed `(약한 일치)`; 2 to 8% of those were right in tests. Without the reranker the first two signals stand, and without Ollama the words do.
 
 **How well it works.** Measured on test questions written without sight of the code:
 

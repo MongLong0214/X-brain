@@ -236,14 +236,48 @@ class ReadingTests(DepthFixture):
         self.assertIn("일치한 이미지 글자", out)
         self.assertIn("Bloom filter: might be in the set", out)
 
+    def test_a_name_in_the_post_outranks_nearer_meaning(self):
+        self.row("1", tags=["trading"], summary="trading with agents", text="TradingAgents is on GitHub")
+        self.row("2", tags=["agents"], summary="how agents fail", text="notes on agents")
+        self.index()
+        with patch.object(xb, "embed_texts", lambda t, timeout=30: [vector(1.0) for _ in t]):
+            self.assertEqual([r["id"] for _, r in xb.find(self.con, "TradingAgents 돌려보려고")], ["1", "2"])
+            self.assertEqual(xb.word_matches(self.con, '"; DROP TABLE words; -- * NEAR('), {})
+
+    def test_words_alone_find_a_post_when_ollama_is_down(self):
+        self.row("1", tags=["trading"], summary="거래 에이전트", text="TradingAgents is on GitHub")
+        self.row("2", tags=["agents"], summary="how agents fail", text="notes")
+        self.index()
+
+        def down(texts, timeout=30):
+            raise OSError
+        with patch.object(xb, "embed_texts", down):
+            self.assertIn("example.invalid/1", xb.search_text("tradingagents", 1))
+
+    def test_the_reranker_orders_an_explicit_search(self):
+        for ident in "123":
+            self.row(ident, tags=["agents"], summary=f"agents {ident}", text="notes on agents")
+        self.extra("3", "link", "restart the worker with a handover note", title="Paper")
+        self.index()
+
+        def scores(query, rows, timeout=1.5, passages=()):
+            return [5.0 if "handover" in p else -5.0 for p in passages]
+        with patch.object(xb, "embed_texts", lambda t, timeout=30: [vector(1.0) for _ in t]), \
+                patch.object(xb, "rerank_scores", scores), patch.object(xb, "PASSAGE_MARGIN", -.01), \
+                patch.object(xb, "SEARCH_FLOOR", 0):
+            self.assertEqual(xb.find(self.con, "carry on with a short note")[0][1]["id"], "3")
+            first, *rest = [line for line in xb.search_text("carry on with a short note").splitlines() if "@" in line]
+            self.assertNotIn("약한 일치", first)
+            self.assertTrue(all("약한 일치" in line for line in rest))
+
     def test_passages_are_rebuilt_only_when_the_content_changes(self):
         self.row("1", tags=["backend"], summary="backend patterns", text="x " * 1500)
         self.extra("1", "link", "bloom filters", title="Guide")
-        self.assertIn("3 passage(s)", self.index()[0])  # two beyond the first 1,200 characters, one linked page
+        self.assertIn("4 passage(s)", self.index()[0])  # the whole, two past 1,200 characters, one linked page
         self.assertIn("0 passage(s)", self.index()[0])
         self.con.execute("UPDATE extras SET text='something else entirely'")
         self.con.commit()
-        self.assertIn("3 passage(s)", self.index()[0])
+        self.assertIn("4 passage(s)", self.index()[0])
 
     def test_the_hook_lets_the_reranker_read_the_passage_that_matched(self):
         self.row("1", tags=["backend"], summary="backend patterns", text="4 patterns you should know")
@@ -403,16 +437,20 @@ class SessionTests(DepthFixture):
         self.row("1", summary="thumbnail formats")
         calls = []
 
-        def fake_rank(con, prompt, strict=True):
-            calls.append(strict)
+        def fake_rank(con, prompt):
             xb.rank.dense, xb.rank.intent, xb.rank.loose = True, .1, []
-            return ["thumbnail"], [] if strict else [(1, .58, self.getrow("1")), (0, .51, self.getrow("1"))]
-        with patch.object(xb, "rank", fake_rank):
+            return ["thumbnail"], []
+
+        def fake_find(con, prompt):
+            calls.append(prompt)
+            xb.find.dense = True
+            return [(.58, self.getrow("1")), (.51, self.getrow("1"))]
+        with patch.object(xb, "rank", fake_rank), patch.object(xb, "find", fake_find):
             self.assertEqual(self.shown("썸네일 모음 저장해둔 거 있었는데"), ["1"])
             self.assertEqual(self.shown("썸네일 만들어줘", "b"), [])
             self.assertEqual(self.shown("북마크는 빼고 썸네일 만들어줘", "c"), [])
             self.assertEqual(self.shown("저장해둔 " + "문서 " * 800, "d"), [])
-        self.assertEqual(calls.count(False), 1)
+        self.assertEqual(len(calls), 1)
 
     def test_the_log_rotates_before_it_fills(self):
         xb.HOOK_LOG.write_text("x" * (xb.HOOK_LOG_MAX // 2 + 1))
