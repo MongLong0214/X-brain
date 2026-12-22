@@ -164,7 +164,7 @@ The hook prefers attaching nothing to attaching something wrong.
 3. **Gate** each candidate. A post is attached only when the prompt names its subject and the post's own metadata or body backs that up. Operational chatter, short replies ("ok", "keep going") and same-word-different-intent prompts are filtered out. By default one reference is attached (`XB_HOOK_MAX` changes this).
 4. **Confidence.** The hook attaches unprompted, so it asks for more than a search does: the score must reach 0.79, or the words the prompt shares with the post must be rare across the database. One ordinary shared word ("CEO", "code") is not enough. The rarity bar (`XB_HOOK_RARITY`, default 9.0, a sum of ln(N/df) over shared words) suits a collection of a few hundred posts or more; a small collection may need a lower value. This trades recall for silence: on everyday work prompts the hook almost never speaks, and it misses some relevant posts. `xb search` and the `xb_search` MCP tool are not affected, so an agent can still look things up itself.
 5. **Intent (optional).** If `intent.json` exists in the data directory (`{"w": [1024 floats], "b": float}`, a linear model over the prompt embedding trained on your own prompts), a prompt that reads as a question about a subject gets a lower bar, down to the search floor; work chatter keeps the strict one. Without the file every prompt gets the strict bar. With the model present, a prompt with several sentences is also scored sentence by sentence (only sentences the model reads as a subject request count), so a format instruction tacked onto a request does not dilute the subject. Without the model only the whole prompt is scored. No model file or trainer ships with the repo.
-6. **Reranker (optional).** When steps 3 to 5 attach nothing and the prompt reads as a subject request (intent ≥ 0.55), the hook sends the three nearest posts, or the passage of linked content that matched, to a local cross-encoder, which reads the prompt and each candidate together. The best post is attached if its relevance logit is at least -1. Without the intent model or a running reranker this step is skipped. Setup:
+6. **Reranker (optional).** The steps above decide *whether* a post belongs in this prompt. *Which* one is decided by the search behind `xb search`: it picks five posts by meaning and words, and a local cross-encoder reads the prompt together with each, or with the passage of linked content that matched. If it prefers another post to the one the steps chose, that one is attached. If the steps chose none and the prompt reads as a subject request (intent ≥ 0.55), the best post is attached when its relevance logit is at least -1. Without the intent model or a running reranker the earlier steps stand alone. Setup:
 
    ```sh
    brew install llama.cpp
@@ -172,14 +172,16 @@ The hook prefers attaching nothing to attaching something wrong.
    curl -L -o bge-reranker-v2-m3-Q8_0.gguf \
      https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF/resolve/main/bge-reranker-v2-m3-Q8_0.gguf
    llama-server -m bge-reranker-v2-m3-Q8_0.gguf --reranking --host 127.0.0.1 --port 18190 \
-     -c 8192 -ub 8192 -b 8192
+     -c 8192 -ub 8192 -b 8192 -t 2 -tb 2
    ```
+
+   On Apple silicon the model runs on the GPU. With the default thread count the processor spends seven times as much work waiting for it (3.0 against 0.4 CPU seconds per request, both answering in 0.42 s).
 
    Run it from a scheduler with keep-alive (for example a launchd agent) so it survives a reboot, at normal priority and with `--load-mode mlock`. A background-priority or paged-out server can take 10 s or more to answer after it sits idle, and the hook gives up after 1.5 s. The server uses about 800 MB of memory.
 
    On a 240-prompt test set labelled blind (120 subject requests, 120 work prompts), the reranker raised correct attachments from 92 to 96 of 120, with one more attachment on the 120 work prompts (3 to 4). On 300 of the owner's real work prompts the number of attachments stayed at 3. p95 hook latency rose by about 0.1 s, because the reranker is called only when the earlier steps attach nothing to a subject request.
 
-7. **Candidate lines (with the reranker).** When nothing is attached but the reranker's best score is at least -2.5, the hook lists the nearest posts in one line each and leaves the judgement to the agent. The bar comes from use: over 14 days the earlier one (-6) showed candidates 346 times and 8 were cited, 6 of them scoring -2.2 or better.
+7. **Candidate lines (with the reranker).** Beside an attached post, up to two others that score at least -2.5 are named in one line each: when the wrong post is attached, the right one is usually next in line. When nothing is attached but the reranker's best score is at least -2.5, the hook lists the nearest posts in one line each and leaves the judgement to the agent. The bar comes from use: over 14 days the earlier one (-6) showed candidates 346 times and 8 were cited, 6 of them scoring -2.2 or better.
 8. **Asking for something saved.** "the thumbnail list I bookmarked", "…있었는데" and "읽었던 글" ask for the collection itself. For these the hook runs a full search, whatever the filters above say.
 9. **Once per session.** A post already shown in a session is not shown again. Session ids are stored hashed in the hook log.
 
@@ -191,17 +193,18 @@ The hook prefers attaching nothing to attaching something wrong.
 
 A result the reranker thinks little of is prefixed `(약한 일치)`; 2 to 8% of those were right in tests. Without the reranker the first two signals stand, and without Ollama the words do.
 
-**How well it works.** Measured on test questions written without sight of the code:
+**How well it works.** The questions were written without sight of the code. "Vectors only" is the version before words and the reranker joined the search, over the same collection of about 1,300 posts.
 
-| | Before linked content was read | Now |
+| | Vectors only | Now |
 |---|---|---|
-| Search, answer only in linked content (80 questions): right post in the top five | 52% | 91% |
-| Search, answer in the post itself (560 questions): right post in the top five | 96% | 96% |
-| Hook, answer only in linked content (80): right post shown | 42% | 64% |
-| Hook, answer in the post itself (560): right post shown | 90% | 87% |
-| Hook, prompts that need no bookmark (560): anything shown | 17% | 5% |
-
-The last two rows are one trade: a higher bar for showing candidates costs a few right ones and removes most of the wrong ones. What the hook leaves out, `xb search` still finds.
+| Search, 243 new questions scored once: right post in the top five | 94% | 99% |
+| Search, 560 questions used in tuning, answer in the post itself | 96% | 99% |
+| Search, 80 questions used in tuning, answer only in linked content | 91% | 94% |
+| Hook, 92 new prompts scored once: right post shown | 76% | 91% |
+| Hook, 560 prompts used in tuning, answer in the post itself | 87% | 94% |
+| Hook, 80 prompts used in tuning, answer only in linked content | 64% | 83% |
+| Hook, 620 test prompts that need no bookmark: anything shown | 5% | 7% |
+| Hook, 813 real prompts from work sessions: anything shown | 3.4% | 3.8% |
 
 The intent filter is a heuristic, not a classifier. Offline tests use synthetic fixtures, including prompts that must attach nothing. If Ollama, the `bge-m3` model or the index is unavailable, retrieval falls back to lexical only. Lookup never writes the index; `xb daily` embeds new and changed posts after classification.
 

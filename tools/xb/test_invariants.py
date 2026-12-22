@@ -603,16 +603,17 @@ class Violations(Fixture):
     def test_V12c_reranker_rescues_only_subject_requests(self):
         self.row(summary='blender guide')
         row = self.con.execute('SELECT * FROM tweets').fetchone()
-        def fake_rank(con, prompt, strict=True):
-            xb.rank.dense, xb.rank.intent, xb.rank.loose = True, intent, [(1, .6, row)]
+        def fake_rank(con, prompt):
+            xb.rank.dense, xb.rank.intent = True, intent
             return ['blender'], []
         calls = []
-        def fake_scores(query, rows, timeout=1.5, passages=()):
-            calls.append(len(rows))
-            return score
-        with patch.object(xb, 'rank', fake_rank), patch.object(xb, 'rerank_scores', fake_scores):
+        def fake_find(con, query, read=None, timeout=5):
+            calls.append(read)
+            xb.find.dense, xb.find.logits = True, {row['id']: score[0]} if score else {}
+            return [(.6, row)]
+        with patch.object(xb, 'rank', fake_rank), patch.object(xb, 'find', fake_find):
             # intent, reranker scores -> attached post, candidate lines
-            for intent, score, attached, hinted in ((.9, [0.5], True, False), (.9, [-2.0], False, True), (.9, [-3.0], False, False),
+            for intent, score, attached, hinted in ((.9, [0.5], True, False), (.9, [-2.0], False, True), (.9, [-3.5], False, False),
                                                     (.9, [-7.0], False, False), (.9, None, False, False),
                                                     (.3, [9.0], False, True), (.1, [9.0], False, False),
                                                     (None, [9.0], False, True)):
@@ -620,7 +621,8 @@ class Violations(Fixture):
                 hits = xb.hook_hits(self.con, 'blender tools for anatomy video')
                 self.assertEqual(bool(hits), attached, (intent, score))
                 self.assertEqual(bool(xb.hook_hits.hints), hinted, (intent, score))
-                self.assertEqual(calls, [1], (intent, score))
+                # Chatter costs no reading at all.
+                self.assertEqual(calls, [xb.HOOK_READ] if intent is None or intent >= xb.HINT_INTENT else [], (intent, score))
             with patch.object(xb, 'HINTS', False):
                 intent, score = .3, [9.0]
                 xb.hook_hits(self.con, 'blender tools for anatomy video')
@@ -635,10 +637,13 @@ class Violations(Fixture):
         line = text.splitlines()[1]
         self.assertLess(len(line), 260)
         self.assertNotIn('[x](', line)
-        def fake_rank(con, prompt, strict=True):
-            xb.rank.dense, xb.rank.intent, xb.rank.loose = True, .3, [(1, .6, row)]
+        def fake_rank(con, prompt):
+            xb.rank.dense, xb.rank.intent = True, .3
             return ['blender'], []
-        with patch.object(xb, 'rank', fake_rank), patch.object(xb, 'rerank_scores', lambda q, r, timeout=1.5, passages=(): [-2.0]):
+        def fake_find(con, query, read=None, timeout=5):
+            xb.find.dense, xb.find.logits = True, {row['id']: -2.0}
+            return [(.6, row)]
+        with patch.object(xb, 'rank', fake_rank), patch.object(xb, 'find', fake_find):
             out = json.loads(self.hook({'prompt': 'blender tools for anatomy video'}))
             self.assertEqual(out['hookSpecificOutput']['additionalContext'], text)
             hermes = json.loads(self.hook({'hook_event_name': 'pre_llm_call',
