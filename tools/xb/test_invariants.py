@@ -416,7 +416,7 @@ class Proven(Fixture):
         rows = [json.loads(line) for line in xb.HOOK_LOG.read_text().splitlines()]
         self.assertEqual(len(rows), CASES)
         for row in rows:
-            self.assertEqual(set(row), {"at","s","ms","terms","passed","kept","weights","ids","hint_ids","recall","relative_trimmed","cap_trimmed","rerank","hints","fallback"})
+            self.assertEqual(set(row), {"at","s","ms","terms","passed","kept","weights","ids","hint_ids","recall","relative_trimmed","cap_trimmed","rerank","hints","fallback","unranked"})
             self.assertEqual(row['ids'], ['1'])
             self.assertEqual((row['terms'],row['passed'],row['kept']),(1,1,1))
             self.assertNotIn("blender", json.dumps(row))
@@ -637,9 +637,10 @@ class Violations(Fixture):
         def fake_rank(con, prompt):
             xb.rank.dense, xb.rank.intent = True, intent
             return ['blender'], []
-        calls = []
+        calls, waits = [], []
         def fake_find(con, query, read=None, timeout=5):
             calls.append(read)
+            waits.append(timeout)
             xb.find.dense, xb.find.logits = True, {row['id']: score[0]} if score else {}
             return [(.6, row)]
         with patch.object(xb, 'rank', fake_rank), patch.object(xb, 'find', fake_find):
@@ -652,8 +653,12 @@ class Violations(Fixture):
                 hits = xb.hook_hits(self.con, 'blender tools for anatomy video')
                 self.assertEqual(bool(hits), attached, (intent, score))
                 self.assertEqual(bool(xb.hook_hits.hints), hinted, (intent, score))
+                self.assertEqual(xb.hook_hits.last['unranked'], bool(calls) and not score, (intent, score))
                 # Chatter costs no reading at all.
                 self.assertEqual(calls, [xb.HOOK_READ] if intent is None or intent >= xb.HINT_INTENT else [], (intent, score))
+            # Embedding and reranking together, with Python's start, end before Claude Code gives the hook up at 5 s.
+            self.assertEqual(set(waits), {xb.HOOK_RERANK_WAIT})
+            self.assertLess(1.5 + xb.HOOK_RERANK_WAIT, 4.5)
             with patch.object(xb, 'HINTS', False):
                 intent, score = .3, [9.0]
                 xb.hook_hits(self.con, 'blender tools for anatomy video')
@@ -855,6 +860,12 @@ class Violations(Fixture):
         with contextlib.redirect_stdout(output):
             xb.cmd_hook_review(argparse.Namespace(n=500))
         self.assertIn('trimmed by relative cut 0',output.getvalue())
+        self.assertNotIn('reranker', output.getvalue())
+        rows = [json.loads(line) for line in xb.HOOK_LOG.read_text().splitlines()]
+        xb.HOOK_LOG.write_text("".join(json.dumps({**r, 'unranked': True}) + "\n" for r in rows))
+        with contextlib.redirect_stdout(output):
+            xb.cmd_hook_review(argparse.Namespace(n=500))
+        self.assertIn(f'the reranker did not answer in time on {len(rows)}', output.getvalue())
 
 
 class Repairs(Fixture):

@@ -2495,6 +2495,7 @@ def hook_confident(con, terms, hit):
 
 
 HOOK_READ = 5         # posts the reranker reads for the hook
+HOOK_RERANK_WAIT = 2.5  # seconds; 1.3 is usual and 1.75 was seen while renders use the GPU. With 1.5 for the embedding it stays inside the hook's 5
 HINT_LINES = 3
 RERANK_FLOOR = -1.0   # bge-reranker-v2-m3 logit; on 300 real work prompts this added no attachment
 RERANK_INTENT = .55   # only prompts that read as a request about a subject
@@ -2604,7 +2605,7 @@ def hook_hits(con, prompt):
     found = []
     if maximum and con is not None and (recall or ranked and getattr(rank, "dense", False)
                                         and (keep or intent is None or intent >= HINT_INTENT)):
-        found = find(con, prompt, read=HOOK_READ, timeout=1.5)
+        found = find(con, prompt, read=HOOK_READ, timeout=HOOK_RERANK_WAIT)
     if found:
         score, row = found[0]
         logit = find.logits.get(row["id"])
@@ -2628,6 +2629,7 @@ def hook_hits(con, prompt):
     rank.reuse = None
     hook_hits.last = {"terms": len(terms), "passed": len(scored), "kept": len(keep), "rerank": reranked,
                       "hints": len(hook_hits.hints), "fallback": bool(getattr(rank, "fallback", False)),
+                      "unranked": bool(found) and not find.logits,
                       "weights": [round(w, 1) for _, w, _ in scored[:maximum + 2]],
                       "recall": bool(recall), "relative_trimmed": len(scored) - len(qualified),
                       "cap_trimmed": max(0, len(qualified) - maximum)}
@@ -2967,6 +2969,9 @@ def cmd_hook_review(args):
     failed = sum(1 for r in rows if r.get("fallback"))
     print(f"candidate lines on {hinted}; embedding failed on {failed}"
           + (" -- check that Ollama answers (xb search should not print weak matches only)" if failed else ""))
+    unranked = sum(1 for r in rows if r.get("unranked"))
+    if unranked:
+        print(f"the reranker did not answer in time on {unranked}, so nothing was offered there")
     times = sorted(r["ms"] for r in rows if isinstance(r.get("ms"), int))
     if times:
         print(f"time per prompt: median {times[len(times) // 2]} ms, 95th percentile {times[int(len(times) * .95)]} ms")
