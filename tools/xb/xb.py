@@ -2731,6 +2731,12 @@ RELAYED = ("<", "[Context]\nScope: ", "[Buzz event: ")
 LONG_PROMPT = 3000   # characters; past this most of a prompt is pasted material
 
 
+def automated_call():
+    """Whether a program started this Claude run (`claude -p`, the Agent SDK) and nobody is typing in it. Claude
+    Code sets this for its hooks; a batch of such runs at once filled the embedding queue for everyone."""
+    return os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk")
+
+
 def request_part(prompt):
     """The two ends of a long prompt: what is asked stands before or after the pasted material.
     An end is a paragraph, or one line where the paragraph is itself the material."""
@@ -2754,6 +2760,8 @@ def cmd_hook(args):
             return
         started = time.monotonic()
         hermes = obj.get("hook_event_name") == "pre_llm_call"
+        if not hermes and automated_call():
+            return
         prompt = hook_prompt(obj) if hermes else obj.get("prompt", "")
         if (not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16000
                 or prompt.lstrip().startswith(RELAYED) or not DB.exists()):

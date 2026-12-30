@@ -49,6 +49,7 @@ class Fixture(unittest.TestCase):
         self.root = Path(tmp.name)
         env = {k: v for k, v in os.environ.items() if not k.startswith("XB_")}
         env.update(XB_DATA=str(self.root), XB_HOOK_LOG=str(self.root / "hook.jsonl"),
+                   CLAUDE_CODE_ENTRYPOINT="cli",
                    XB_VAULT=str(self.root / "vault"), XB_OLLAMA="http://127.0.0.1:11434",
                    XB_HOOK_RARITY="0",  # fixtures are tiny corpora; the gate has its own test
                    PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
@@ -392,6 +393,20 @@ class Proven(Fixture):
             self.con.execute("UPDATE tweets SET tags=?, keywords=?", (self.rng.choice(pool),self.rng.choice(pool)))
             self.con.commit()
             self.assert_hook_shape(self.hook({"prompt":"blender"}))
+
+    def test_automated_runs_get_nothing_and_cost_nothing(self):
+        self.row()
+        for entry in ("sdk-cli", "sdk-py", "sdk-ts"):
+            with patch.dict(os.environ, {"CLAUDE_CODE_ENTRYPOINT": entry}), \
+                    patch.object(xb, "hook_hits", side_effect=AssertionError("looked up")) as looked:
+                self.assertEqual(self.hook({"prompt": "blender"}), "")
+                self.assertEqual(looked.call_count, 0)
+        self.assertFalse(xb.HOOK_LOG.exists())
+        for entry in ("cli", None):  # a person's session, and a caller that sets nothing (Codex)
+            with patch.dict(os.environ, {"CLAUDE_CODE_ENTRYPOINT": entry or ""}):
+                self.assertTrue(self.hook({"prompt": "blender", "session_id": str(entry)}))
+        with patch.dict(os.environ, {"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}):  # Hermes is asked by a person
+            self.assertIn("context", self.hook({"hook_event_name": "pre_llm_call", "extra": {"user_message": "blender"}}))
 
     def test_P15_log_schema_no_direct_prompt_flow_and_oserror(self):
         self.row()
